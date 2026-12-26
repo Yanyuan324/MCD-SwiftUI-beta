@@ -114,6 +114,19 @@ final class AppStore: ObservableObject {
     @Published var creatingOrder = false
     var lastOrderedFingerprint: String?
     @Published var addresses: [DeliveryAddress] = []
+    @Published var allAddresses: [DeliveryAddress] = []
+    var hiddenAddressIDs: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "hiddenAddressIDs") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: "hiddenAddressIDs") }
+    }
+    func hideAddress(_ id: String) {
+        var h = hiddenAddressIDs; h.insert(id); hiddenAddressIDs = h
+        addresses = allAddresses.filter { !h.contains($0.id) }
+    }
+    func restoreAddress(_ id: String) {
+        var h = hiddenAddressIDs; h.remove(id); hiddenAddressIDs = h
+        addresses = allAddresses.filter { !h.contains($0.id) }
+    }
     @Published var selectedAddress: DeliveryAddress?
     var pickupStore: Store?
     @Published var currentLocation: CLLocation?
@@ -269,7 +282,8 @@ final class AppStore: ObservableObject {
                         longitude: item.field(["longitude", "lng", "lon", "addressLongitude", "poiLongitude", "x"])?.number))
                 }
             }
-            addresses = found
+            allAddresses = found
+            addresses = found.filter { !hiddenAddressIDs.contains($0.id) }
         } catch {
             errorText = "配送地址加载失败：\(error.localizedDescription)"
         }
@@ -1501,6 +1515,11 @@ struct MineView: View {
                         OrdersView()
                     } label: {
                         Label("我的订单", systemImage: "list.bullet.rectangle")
+                    }
+                    NavigationLink {
+                        AddressManageView()
+                    } label: {
+                        Label("地址管理", systemImage: "mappin.and.ellipse")
                     }
                 }
             }
