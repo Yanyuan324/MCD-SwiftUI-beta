@@ -10,6 +10,8 @@ struct MyCoupon: Identifiable {
     let statusText: String
     var productCodes: [String] = []
     var productNames: [String] = []
+    var isAvailable: Bool = true
+    var unavailableReason: String = ""
     var groupKey: String { name }
 }
 
@@ -325,6 +327,73 @@ enum CouponFieldSupport {
         return (usable, end)
     }
 
+
+    static func date(fromParsed text: String) -> Date? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = text.count > 10 ? "yyyy-MM-dd HH:mm" : "yyyy-MM-dd"
+        return f.date(from: text)
+    }
+
+    // 可用性以服务端 enable / currentDayAvailableCount 为准（实测：未来券、早餐时段外券均为 0），
+    // 再叠加本地时间校验（起止、星期、每日时段）兜底。currentChannelCanRedeem 实测全为 false，不作依据。
+    static func availability(_ item: JSONValue, now: Date = Date()) -> (available: Bool, reason: String) {
+        let status = item.str(["statusText", "status", "useStatusText", "couponStatus"])
+        for word in ["已过期", "已失效", "已使用", "不可用", "已作废"] where status.contains(word) {
+            return (false, word)
+        }
+        if let total = item.field(["totalAvailableCount"])?.number, total <= 0 {
+            return (false, "已用完")
+        }
+        let startText = parseDateText(item.str(["tradeStartDateTime", "tradeStartDate", "validStartTime", "startTime", "beginTime"]))
+        let endText = parseDateText(item.str(["tradeEndDateTime", "tradeEndDate", "validEndTime", "expireTime", "endTime"]))
+        if let end = date(fromParsed: endText) {
+            let deadline = endText.count > 10 ? end.addingTimeInterval(59) : Calendar.current.date(byAdding: .day, value: 1, to: end) ?? end
+            if now > deadline { return (false, "已过期") }
+        }
+        if let start = date(fromParsed: startText), now < start {
+            return (false, "\(startText) 起可用")
+        }
+        let weekdays = item.field(["weekdays", "weekDays", "availableWeekdays"])?.list.compactMap { $0.number.map(Int.init) } ?? []
+        if !weekdays.isEmpty {
+            let today = Calendar.current.component(.weekday, from: now)
+            if !weekdays.contains(today) {
+                let names = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+                let text = weekdays.filter { (1...7).contains($0) }.map { names[$0] }.joined(separator: "、")
+                return (false, text.isEmpty ? "今日不可用" : "\(text)可用")
+            }
+        }
+        let periods = item.field(["tradeTimePeriods", "timePeriods", "availablePeriods"])?.list ?? []
+        if !periods.isEmpty {
+            let cal = Calendar.current
+            let mins = cal.component(.hour, from: now) * 60 + cal.component(.minute, from: now)
+            var labels: [String] = []
+            var inside = false
+            for period in periods {
+                let st = period.str(["startTime", "beginTime", "start"])
+                let et = period.str(["endTime", "finishTime", "end"])
+                func toMins(_ t: String) -> Int? {
+                    let parts = t.split(separator: ":").compactMap { Int($0) }
+                    return parts.count >= 2 ? parts[0] * 60 + parts[1] : nil
+                }
+                if let a = toMins(st), let b = toMins(et) {
+                    if mins >= a && mins <= b { inside = true }
+                    labels.append("\(String(st.prefix(5)))-\(String(et.prefix(5)))")
+                }
+            }
+            if !labels.isEmpty && !inside {
+                return (false, "可用时段 \(labels.joined(separator: "、"))")
+            }
+        }
+        if let enable = item.field(["enable", "enabled", "isEnable", "isEnabled"])?.number, enable == 0 {
+            return (false, "今日不可用")
+        }
+        if let todayCount = item.field(["currentDayAvailableCount", "todayAvailableCount"])?.number, todayCount <= 0 {
+            return (false, "今日不可用")
+        }
+        return (true, "")
+    }
+
     static func productInfo(_ item: JSONValue) -> (codes: [String], names: [String]) {
         let codeKeys: Set<String> = [
             "productcode", "mealcode", "goodscode", "itemcode", "skucode", "sku",
@@ -392,11 +461,14 @@ struct MyCouponsView: View {
     @State private var loading = false
     @State private var errorText: String?
     @State private var expanded: Set<String> = []
+    @State private var showUnavailable = false
     @State private var detailCoupon: MyCoupon?
     @AppStorage("couponBigCard") private var couponBigCard = true
 
-    var groups: [(key: String, items: [MyCoupon])] {
-        let filtered = coupons
+    var availableCoupons: [MyCoupon] { coupons.filter { $0.isAvailable } }
+    var unavailableCoupons: [MyCoupon] { coupons.filter { !$0.isAvailable } }
+
+    func groups(from filtered: [MyCoupon]) -> [(key: String, items: [MyCoupon])] {
         var order: [String] = []
         var map: [String: [MyCoupon]] = [:]
         for c in filtered {
@@ -421,6 +493,7 @@ struct MyCouponsView: View {
                 let desc = item.str(["description", "desc", "subTitle", "subtitle", "ruleText", "useRule", "remark", "couponDesc"])
                 let couponTimes = CouponFieldSupport.times(item, desc: desc)
                 let product = CouponFieldSupport.productInfo(item)
+                let availability = CouponFieldSupport.availability(item)
                 out.append(MyCoupon(
                     id: uid,
                     name: name,
@@ -436,7 +509,9 @@ struct MyCouponsView: View {
                     }(),
                     statusText: item.str(["statusText", "status", "useStatusText"]),
                     productCodes: product.codes,
-                    productNames: product.names
+                    productNames: product.names,
+                    isAvailable: availability.available,
+                    unavailableReason: availability.reason
                 ))
             }
         }
@@ -486,6 +561,9 @@ struct MyCouponsView: View {
                 if !c.expireTime.isEmpty {
                     Text("到期时间：\(c.expireTime)").font(.caption).foregroundStyle(.orange)
                 }
+                if !c.isAvailable && !c.unavailableReason.isEmpty {
+                    Text(c.unavailableReason).font(.caption.bold()).foregroundStyle(.secondary)
+                }
                 if !c.statusText.isEmpty && c.statusText != "请求成功" {
                     Text(c.statusText).font(.caption).foregroundStyle(.secondary)
                 }
@@ -528,6 +606,9 @@ struct MyCouponsView: View {
                 if !c.expireTime.isEmpty {
                     Text("到期时间：\(c.expireTime)").font(.caption).foregroundStyle(.orange)
                 }
+                if !c.isAvailable && !c.unavailableReason.isEmpty {
+                    Text(c.unavailableReason).font(.caption.bold()).foregroundStyle(.secondary)
+                }
                 if !c.statusText.isEmpty && c.statusText != "请求成功" {
                     Text(c.statusText).font(.caption).foregroundStyle(.secondary)
                 }
@@ -537,10 +618,14 @@ struct MyCouponsView: View {
                     if isGroup {
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                             .font(.caption).foregroundStyle(.secondary)
-                    } else {
+                    } else if c.isAvailable {
                         Text("去使用").font(.subheadline).fontWeight(.medium).foregroundStyle(.black)
                             .padding(.horizontal, 14).padding(.vertical, 6)
                             .background(Design.brandYellow, in: Capsule())
+                    } else {
+                        Text("不可用").font(.subheadline).fontWeight(.medium).foregroundStyle(.secondary)
+                            .padding(.horizontal, 14).padding(.vertical, 6)
+                            .background(Color.gray.opacity(0.15), in: Capsule())
                     }
                 }
             }
@@ -551,6 +636,20 @@ struct MyCouponsView: View {
         .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius))
         .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
         .contentShape(Rectangle())
+        .opacity(c.isAvailable ? 1 : 0.65)
+    }
+
+    @ViewBuilder
+    func unavailableHeader() -> some View {
+        HStack {
+            Text("不可用优惠券（\(unavailableCoupons.count)张）").font(.headline).foregroundStyle(.secondary)
+            Spacer()
+            Image(systemName: showUnavailable ? "chevron.up" : "chevron.down")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation { showUnavailable.toggle() } }
     }
 
     var body: some View {
@@ -563,7 +662,7 @@ struct MyCouponsView: View {
                     } else if coupons.isEmpty {
                         Text("暂无优惠券").foregroundStyle(.secondary)
                     } else {
-                        ForEach(groups, id: \.key) { group in
+                        ForEach(groups(from: availableCoupons), id: \.key) { group in
                             if group.items.count == 1, let c = group.items.first {
                                 couponCard(c, count: 1, isGroup: false, isExpanded: false)
                                     .onTapGesture { detailCoupon = c }
@@ -581,6 +680,30 @@ struct MyCouponsView: View {
                                 }
                             }
                         }
+                        if !unavailableCoupons.isEmpty {
+                            unavailableHeader()
+                            if showUnavailable {
+                                ForEach(groups(from: unavailableCoupons), id: \.key) { group in
+                                    if group.items.count == 1, let c = group.items.first {
+                                        couponCard(c, count: 1, isGroup: false, isExpanded: false)
+                                            .onTapGesture { detailCoupon = c }
+                                    } else if let first = group.items.first {
+                                        couponCard(first, count: group.items.count, isGroup: true, isExpanded: expanded.contains("unavailable-" + group.key))
+                                            .onTapGesture {
+                                                let key = "unavailable-" + group.key
+                                                if expanded.contains(key) { expanded.remove(key) } else { expanded.insert(key) }
+                                            }
+                                        if expanded.contains("unavailable-" + group.key) {
+                                            ForEach(Array(group.items.enumerated()), id: \.offset) { i, c in
+                                                couponCard(c, count: 1, isGroup: false, isExpanded: false)
+                                                    .padding(.leading, 16)
+                                                    .onTapGesture { detailCoupon = c }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(12)
@@ -593,7 +716,7 @@ struct MyCouponsView: View {
             } else if coupons.isEmpty {
                 Text("暂无优惠券").foregroundStyle(.secondary)
             } else {
-                ForEach(groups, id: \.key) { group in
+                ForEach(groups(from: availableCoupons), id: \.key) { group in
                     if group.items.count == 1, let c = group.items.first {
                         couponRow(c, count: 1, isGroup: false, isExpanded: false)
                             .onTapGesture { detailCoupon = c }
@@ -615,6 +738,34 @@ struct MyCouponsView: View {
                                 .padding(.leading, 16)
                                 .contentShape(Rectangle())
                                 .onTapGesture { detailCoupon = c }
+                            }
+                        }
+                    }
+                }
+                if !unavailableCoupons.isEmpty {
+                    unavailableHeader()
+                    if showUnavailable {
+                        ForEach(groups(from: unavailableCoupons), id: \.key) { group in
+                            if group.items.count == 1, let c = group.items.first {
+                                couponRow(c, count: 1, isGroup: false, isExpanded: false)
+                                    .onTapGesture { detailCoupon = c }
+                            } else if let first = group.items.first {
+                                couponRow(first, count: group.items.count, isGroup: true, isExpanded: expanded.contains("unavailable-" + group.key))
+                                    .onTapGesture {
+                                        let key = "unavailable-" + group.key
+                                        if expanded.contains(key) { expanded.remove(key) } else { expanded.insert(key) }
+                                    }
+                                if expanded.contains("unavailable-" + group.key) {
+                                    ForEach(Array(group.items.enumerated()), id: \.offset) { i, c in
+                                        HStack(spacing: 8) {
+                                            Text("第 \(i + 1) 张").font(.caption).foregroundStyle(.secondary)
+                                            couponRow(c, count: 1, isGroup: false, isExpanded: false)
+                                        }
+                                        .padding(.leading, 16)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { detailCoupon = c }
+                                    }
+                                }
                             }
                         }
                     }
@@ -682,6 +833,9 @@ struct CouponDetailView: View {
                     if !coupon.expireTime.isEmpty {
                         Text("到期时间：\(coupon.expireTime)").foregroundStyle(.orange)
                     }
+                    if !coupon.isAvailable && !coupon.unavailableReason.isEmpty {
+                        Text(coupon.unavailableReason).bold().foregroundStyle(.secondary)
+                    }
                     if !coupon.statusText.isEmpty && coupon.statusText != "请求成功" {
                         Text(coupon.statusText).foregroundStyle(.secondary)
                     }
@@ -691,8 +845,9 @@ struct CouponDetailView: View {
             Button {
                 useCoupon()
             } label: {
-                Text("去使用").bold().frame(maxWidth: .infinity)
+                Text(coupon.isAvailable ? "去使用" : "不可用").bold().frame(maxWidth: .infinity)
             }
+            .disabled(!coupon.isAvailable)
             .buttonStyle(.borderedProminent)
             .tint(Color(red: 1, green: 0.78, blue: 0))
             .foregroundStyle(.black)
