@@ -73,11 +73,13 @@ jobs:
             gh release create "$TAG" McDApp-unsigned.ipa --title "麦当当 $TAG" --notes-file release-notes.md
           fi
           gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "McDApp-unsigned.ipa"
-      - name: Announce update
+      - name: Commit IPA and announce update
         env:
           VERSION: ${{ steps.ver.outputs.version }}
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
+          mkdir -p ipa
+          cp McDApp-unsigned.ipa ipa/McDApp-unsigned.ipa
           python3 - <<'PY'
           import json, os, pathlib
           version = os.environ["VERSION"]
@@ -91,7 +93,7 @@ jobs:
           PY
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          git add version.json
-          git diff --cached --quiet || git commit -m "公告 ${TAG} 更新 [skip ci]"
+          git add ipa/McDApp-unsigned.ipa version.json
+          git diff --cached --quiet || git commit -m "更新 IPA 包并公告 ${TAG} [skip ci]"
           git pull --rebase origin main
           git push
