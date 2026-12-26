@@ -578,6 +578,7 @@ struct MyCouponsView: View {
                     .map { $0.str(["value", "label", "name"]) }.joined(separator: " ")
                 let isOrderCoupon = promotionType == 2 || childrenType == 31
                     || tagText.contains("order coupon") || tagText.contains("订单券")
+                let virtualUnavailableReason = store.virtualCouponUnavailableReason(couponId: couponId)
                 out.append(MyCoupon(
                     id: uid,
                     name: name,
@@ -594,8 +595,8 @@ struct MyCouponsView: View {
                     statusText: item.str(["statusText", "status", "useStatusText"]),
                     productCodes: product.codes,
                     productNames: product.names,
-                    isAvailable: availability.available,
-                    unavailableReason: availability.reason,
+                    isAvailable: virtualUnavailableReason == nil && availability.available,
+                    unavailableReason: virtualUnavailableReason ?? availability.reason,
                     canUseInStore: channels.inStore,
                     canUseDelivery: channels.delivery,
                     couponId: couponId,
@@ -888,6 +889,19 @@ struct MyCouponsView: View {
             Button("刷新") { load() }
         }
         .onAppear { load() }
+        .onChange(of: store.virtualCouponUnavailableReasons) { _, _ in
+            coupons = coupons.map { coupon in
+                var copy = coupon
+                if let reason = store.virtualCouponUnavailableReason(couponId: coupon.couponId) {
+                    copy.isAvailable = false
+                    copy.unavailableReason = reason
+                } else if copy.unavailableReason.hasPrefix("当前餐厅不可用") {
+                    copy.isAvailable = true
+                    copy.unavailableReason = ""
+                }
+                return copy
+            }
+        }
         .sheet(item: $detailCoupon) { c in
             CouponDetailView(coupon: c)
                 .environmentObject(store)
