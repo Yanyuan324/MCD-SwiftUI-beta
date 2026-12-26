@@ -1,5 +1,5 @@
 {
   "version": "1.0.3",
-  "ipa": "https://raw.githubusercontent.com/Yanyuan324/MCD-SwiftUI-beta/main/ipa/McDApp-unsigned.ipa",
+  "ipa": "https://github.com/Yanyuan324/MCD-SwiftUI-beta/releases/download/v1.0.3/McDApp-unsigned.ipa",
   "changelog": "麦当当 1.0.3 更新日志\n1. 选餐厅列表加门店照片，接口有图才显示\n2. 头像和昵称提示只在本地生效；没设置头像时右下角显示小加号，昵称旁显示小铅笔图标\n3. 积分抽奖抽完保存抽奖记录和抽中的奖品，抽奖页可看历史\n4. 抽奖没中奖显示「没抽中」，不再显示「请求成功」\n5. 选规格预览图加强同类匹配，大薯条、大杯等规格借同类餐品图\n6. 特制页面小料加圆形预览图，接口有图才显示，没有纯文字\n7. 每版构建自动发 GitHub Release，IPA 作附件，更新日志同步到 Release\n8. 已选餐品面板高度随商品自适应，1 个只显示一行，最多三行，超过滑动查看\n9. 点底栏「我的」只刷新积分，不刷订单；打开「我的订单」再刷新订单"
 }
