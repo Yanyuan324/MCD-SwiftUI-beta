@@ -295,7 +295,7 @@ struct ProductImageView: View {
                 .resizable().scaledToFit()
                 .frame(width: size, height: size)
         } else if let url = URL(string: normalizeImageURL(image)), normalizeImageURL(image).hasPrefix("http") {
-            AsyncImage(url: url) { img in img.resizable().scaledToFill() }
+            AsyncImage(url: url) { img in img.resizable().scaledToFit() }
                 placeholder: { Color.gray.opacity(0.12) }
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
