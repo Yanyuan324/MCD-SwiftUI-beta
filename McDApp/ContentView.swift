@@ -71,6 +71,15 @@ struct Meal: Identifiable {
     let category: String
 }
 
+struct CartItem: Identifiable {
+    let id: String
+    let meal: Meal
+    var quantity: Int
+    let roundList: JSONValue?
+    let specText: String
+    let extraPrice: Double
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var token: String {
@@ -79,7 +88,7 @@ final class AppStore: ObservableObject {
     @Published var stores: [Store] = []
     @Published var selectedStore: Store?
     @Published var meals: [Meal] = []
-    @Published var cart: [String: Int] = [:]
+    @Published var cartItems: [CartItem] = []
     @Published var busy = false
     @Published var errorText: String?
     @Published var priceText: String?
@@ -94,14 +103,28 @@ final class AppStore: ObservableObject {
         token = UserDefaults.standard.string(forKey: "mcpToken") ?? ""
     }
 
-    var cartMeals: [(Meal, Int)] {
-        meals.compactMap { m in
-            if let q = cart[m.code], q > 0 { return (m, q) }
-            return nil
+    var cartCount: Int { cartItems.reduce(0) { $0 + $1.quantity } }
+    var cartTotal: Double { cartItems.reduce(0) { $0 + (($1.meal.price ?? 0) + $1.extraPrice) * Double($1.quantity) } }
+    func plainQuantity(_ meal: Meal) -> Int {
+        cartItems.first(where: { $0.id == meal.code })?.quantity ?? 0
+    }
+    func setPlainQuantity(_ meal: Meal, _ qty: Int) {
+        if qty <= 0 {
+            cartItems.removeAll { $0.id == meal.code }
+        } else if let i = cartItems.firstIndex(where: { $0.id == meal.code }) {
+            cartItems[i].quantity = qty
+        } else {
+            cartItems.append(CartItem(id: meal.code, meal: meal, quantity: qty, roundList: nil, specText: "", extraPrice: 0))
         }
     }
-    var cartCount: Int { cart.values.reduce(0, +) }
-    var cartTotal: Double { cartMeals.reduce(0) { $0 + ($1.0.price ?? 0) * Double($1.1) } }
+    func addSpecItem(meal: Meal, quantity: Int, roundList: JSONValue?, specText: String, extraPrice: Double) {
+        let id = meal.code + "|" + specText
+        if let i = cartItems.firstIndex(where: { $0.id == id }) {
+            cartItems[i].quantity += quantity
+        } else {
+            cartItems.append(CartItem(id: id, meal: meal, quantity: quantity, roundList: roundList, specText: specText, extraPrice: extraPrice))
+        }
+    }
 
     private func run(_ work: @escaping () async throws -> Void) {
         busy = true
@@ -180,7 +203,7 @@ final class AppStore: ObservableObject {
                 return false
             } else if autoSelect, let first = found.first {
                 selectedStore = first
-                cart = [:]
+                cartItems = []
                 loadMenu()
                 return true
             }
@@ -261,8 +284,13 @@ final class AppStore: ObservableObject {
             "storeCode": .string(selectedStore?.storeCode ?? ""),
             "orderType": .number(1),
             "beType": .number(1),
-            "items": .array(cartMeals.map { meal, qty in
-                .object(["productCode": .string(meal.code), "quantity": .number(Double(qty))])
+            "items": .array(cartItems.map { item in
+                var obj: [String: JSONValue] = [
+                    "productCode": .string(item.meal.code),
+                    "quantity": .number(Double(item.quantity))
+                ]
+                if let rl = item.roundList { obj["roundList"] = rl }
+                return .object(obj)
             })
         ]
         return args
@@ -377,7 +405,7 @@ struct OrderView: View {
 
     func pick(_ s: Store) {
         store.selectedStore = s
-        store.cart = [:]
+        store.cartItems = []
         store.loadMenu()
         showMenu = true
     }
@@ -463,7 +491,7 @@ struct SearchStoresView: View {
                     ForEach(store.stores) { s in
                         Button {
                             store.selectedStore = s
-                            store.cart = [:]
+                            store.cartItems = []
                             store.loadMenu()
                             dismiss()
                             showMenu = true
@@ -496,6 +524,7 @@ struct MenuView: View {
     @EnvironmentObject var store: AppStore
     @State private var selectedCategory: String?
     @State private var showCart = false
+    @State private var detailMeal: Meal?
 
     var categories: [String] {
         var seen: [String] = []
@@ -529,6 +558,8 @@ struct MenuView: View {
 
             List(store.meals.filter { $0.category == currentCategory }) { meal in
                 HStack(spacing: 12) {
+                    Button { detailMeal = meal } label: {
+                    HStack(spacing: 12) {
                     if let url = URL(string: meal.image), meal.image.hasPrefix("http") {
                         AsyncImage(url: url) { img in
                             img.resizable().scaledToFill()
@@ -539,17 +570,20 @@ struct MenuView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                     VStack(alignment: .leading) {
-                        Text(meal.name)
+                        Text(meal.name).foregroundStyle(.primary)
                         if let p = meal.price {
                             Text(formatPrice(p)).font(.subheadline).foregroundStyle(.orange)
                         }
+                        Text("选规格").font(.caption).foregroundStyle(.secondary)
+                    }
+                    }
                     }
                     Spacer()
                     Stepper(value: Binding(
-                        get: { store.cart[meal.code] ?? 0 },
-                        set: { store.cart[meal.code] = $0 }
+                        get: { store.plainQuantity(meal) },
+                        set: { store.setPlainQuantity(meal, $0) }
                     ), in: 0...20) {
-                        Text("\(store.cart[meal.code] ?? 0)")
+                        Text("\(store.plainQuantity(meal))")
                     }
                     .fixedSize()
                 }
@@ -577,6 +611,148 @@ struct MenuView: View {
             .background(.bar)
         }
         .sheet(isPresented: $showCart) { CartView() }
+        .sheet(item: $detailMeal) { meal in MealDetailView(meal: meal) }
+    }
+}
+
+struct MealDetailView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
+    let meal: Meal
+    @State private var rounds: [JSONValue] = []
+    @State private var picks: [Int: Int] = [:]
+    @State private var quantity = 1
+    @State private var loading = true
+    @State private var loadError: String?
+
+    func choices(_ round: JSONValue) -> [JSONValue] {
+        round.dict["choices"]?.list ?? round.dict["choiceList"]?.list ?? []
+    }
+    func diff(_ choice: JSONValue) -> Double {
+        if let n = choice.field(["diffPrice"])?.number { return n }
+        let s = choice.str(["diffPrice"])
+        let cleaned = s.filter { $0.isNumber || $0 == "." || $0 == "-" }
+        return Double(cleaned) ?? 0
+    }
+    var extraTotal: Double {
+        rounds.enumerated().reduce(0) { sum, pair in
+            let cs = choices(pair.element)
+            guard let idx = picks[pair.offset], cs.indices.contains(idx) else { return sum }
+            return sum + diff(cs[idx])
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        if let url = URL(string: meal.image), meal.image.hasPrefix("http") {
+                            AsyncImage(url: url) { img in img.resizable().scaledToFill() }
+                                placeholder: { Color.gray.opacity(0.15) }
+                                .frame(width: 64, height: 64)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        VStack(alignment: .leading) {
+                            Text(meal.name).font(.headline)
+                            if let p = meal.price {
+                                Text(formatPrice(p + extraTotal)).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
+                if loading {
+                    Section { HStack { ProgressView(); Text("加载规格…") } }
+                } else if rounds.isEmpty {
+                    Section {
+                        Text(loadError ?? "这个餐品没有可选规格，直接加入购物车就行")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(Array(rounds.enumerated()), id: \.offset) { ri, round in
+                    Section(round.str(["name", "title", "roundName"]).isEmpty ? "选一项" : round.str(["name", "title", "roundName"])) {
+                        ForEach(Array(choices(round).enumerated()), id: \.offset) { ci, choice in
+                            Button { picks[ri] = ci } label: {
+                                HStack {
+                                    Text(choice.str(["name", "productName"])).foregroundStyle(.primary)
+                                    Spacer()
+                                    let d = diff(choice)
+                                    if d != 0 {
+                                        Text(d > 0 ? "+\(formatPrice(d))" : formatPrice(d))
+                                            .font(.subheadline).foregroundStyle(.orange)
+                                    }
+                                    if picks[ri] == ci {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.orange)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Stepper("数量：\(quantity)", value: $quantity, in: 1...20)
+                    Button("加入购物车") {
+                        var roundList: JSONValue?
+                        var specParts: [String] = []
+                        if !rounds.isEmpty {
+                            var arr: [JSONValue] = []
+                            for (ri, round) in rounds.enumerated() {
+                                let cs = choices(round)
+                                guard let idx = picks[ri], cs.indices.contains(idx) else { continue }
+                                let choice = cs[idx]
+                                let roundId = round.str(["round", "roundId", "id"])
+                                arr.append(.object([
+                                    "round": .string(roundId.isEmpty ? "\(ri + 1)" : roundId),
+                                    "comboItemList": .array([.object([
+                                        "code": .string(choice.str(["code", "productCode"])),
+                                        "quantity": .number(1)
+                                    ])])
+                                ]))
+                                specParts.append(choice.str(["name", "productName"]))
+                            }
+                            roundList = .array(arr)
+                        }
+                        store.addSpecItem(meal: meal, quantity: quantity, roundList: roundList,
+                                          specText: specParts.joined(separator: "、"), extraPrice: extraTotal)
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+            }
+            .navigationTitle("选规格")
+            .navigationBarTitleDisplayMode(.inline)
+            .task {
+                guard let s = store.selectedStore else { loading = false; return }
+                do {
+                    let r = try await store.client.callTool(token: store.token, name: "query-meal-detail", arguments: [
+                        "storeCode": .string(s.storeCode),
+                        "orderType": .number(1),
+                        "beType": .number(1),
+                        "code": .string(meal.code)
+                    ])
+                    let data = r.dict["data"] ?? r
+                    rounds = data.dict["rounds"]?.list ?? []
+                    for (ri, round) in rounds.enumerated() {
+                        let cs = choices(round)
+                        if let idx = cs.firstIndex(where: { ($0.field(["quantity"])?.number ?? 0) > 0 }) {
+                            picks[ri] = idx
+                        } else if let idx = cs.firstIndex(where: { ($0.field(["isDefault"])?.number ?? 0) == 1 }) {
+                            picks[ri] = idx
+                        } else if !cs.isEmpty {
+                            picks[ri] = 0
+                        }
+                    }
+                    if rounds.isEmpty {
+                        let msg = r.str(["message"])
+                        if !msg.isEmpty && msg != "请求成功" { loadError = "规格没查到：\(msg)" }
+                    }
+                } catch {
+                    loadError = "规格加载失败：\(error.localizedDescription)"
+                }
+                loading = false
+            }
+        }
     }
 }
 
@@ -586,15 +762,28 @@ struct CartView: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(store.cartMeals, id: \.0.id) { meal, qty in
+                ForEach(store.cartItems) { item in
                     HStack {
-                        Text(meal.name)
+                        VStack(alignment: .leading) {
+                            Text(item.meal.name)
+                            if !item.specText.isEmpty {
+                                Text(item.specText).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         Spacer()
-                        Text("×\(qty)")
-                        if let p = meal.price {
-                            Text(formatPrice(p * Double(qty))).foregroundStyle(.orange)
+                        Text("×\(item.quantity)")
+                        if let p = item.meal.price {
+                            Text(formatPrice((p + item.extraPrice) * Double(item.quantity))).foregroundStyle(.orange)
                         }
                     }
+                    .swipeActions {
+                        Button("删除", role: .destructive) {
+                            store.cartItems.removeAll { $0.id == item.id }
+                        }
+                    }
+                }
+                if store.cartItems.isEmpty {
+                    Text("购物车是空的，去点餐页选餐品").foregroundStyle(.secondary)
                 }
                 if let text = store.priceText {
                     Section("算价结果") { Text(text) }
