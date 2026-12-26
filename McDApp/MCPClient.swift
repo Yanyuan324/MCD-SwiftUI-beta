@@ -1,0 +1,128 @@
+import Foundation
+
+enum MCPError: LocalizedError {
+    case noToken
+    case http(Int, String)
+    case message(String)
+    var errorDescription: String? {
+        switch self {
+        case .noToken: return "还没填 Token，去「设置」里填"
+        case .http(let code, let body): return "请求失败（\(code)）：\(body.prefix(200))"
+        case .message(let m): return m
+        }
+    }
+}
+
+final class MCPClient {
+    private var nextId = 1
+    private var initialized = false
+    private var sessionId: String?
+
+    func reset() {
+        initialized = false
+        sessionId = nil
+    }
+
+    private func post(token: String, body: [String: JSONValue]) async throws -> (Data, HTTPURLResponse) {
+        var req = URLRequest(url: URL(string: "https://mcp.mcd.cn")!)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        if let sid = sessionId { req.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id") }
+        req.httpBody = try JSONEncoder().encode(JSONValue.object(body))
+        req.timeoutInterval = 30
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw MCPError.message("网络异常") }
+        if let sid = http.value(forHTTPHeaderField: "Mcp-Session-Id") { sessionId = sid }
+        return (data, http)
+    }
+
+    private func parseRPC(_ data: Data) throws -> JSONValue {
+        let text = String(decoding: data, as: UTF8.self)
+        var candidates: [String] = []
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+            candidates.append(text)
+        }
+        for line in text.split(separator: "\n") {
+            let l = line.trimmingCharacters(in: .whitespaces)
+            if l.hasPrefix("data:") {
+                candidates.append(String(l.dropFirst(5)).trimmingCharacters(in: .whitespaces))
+            }
+        }
+        for c in candidates {
+            if let d = c.data(using: .utf8),
+               let v = try? JSONDecoder().decode(JSONValue.self, from: d),
+               v.dict["result"] != nil || v.dict["error"] != nil {
+                return v
+            }
+        }
+        throw MCPError.message("看不懂服务器返回：\(text.prefix(200))")
+    }
+
+    private func rpc(token: String, method: String, params: [String: JSONValue]) async throws -> JSONValue {
+        let id = nextId
+        nextId += 1
+        let (data, http) = try await post(token: token, body: [
+            "jsonrpc": .string("2.0"),
+            "id": .number(Double(id)),
+            "method": .string(method),
+            "params": .object(params)
+        ])
+        if http.statusCode == 401 { throw MCPError.message("Token 无效或过期，去开放平台重新获取") }
+        if http.statusCode == 429 { throw MCPError.message("请求太频繁，稍等一分钟") }
+        guard (200..<300).contains(http.statusCode) else {
+            throw MCPError.http(http.statusCode, String(decoding: data, as: UTF8.self))
+        }
+        let v = try parseRPC(data)
+        if let err = v.dict["error"] {
+            throw MCPError.message(err.str(["message"]).isEmpty ? "服务器报错" : err.str(["message"]))
+        }
+        return v.dict["result"] ?? .null
+    }
+
+    private func ensureInitialized(token: String) async throws {
+        if initialized { return }
+        _ = try await rpc(token: token, method: "initialize", params: [
+            "protocolVersion": .string("2025-06-18"),
+            "capabilities": .object([:]),
+            "clientInfo": .object(["name": .string("McD-SwiftUI"), "version": .string("1.0.0")])
+        ])
+        _ = try? await post(token: token, body: [
+            "jsonrpc": .string("2.0"),
+            "method": .string("notifications/initialized")
+        ])
+        initialized = true
+    }
+
+    func callTool(token: String, name: String, arguments: [String: JSONValue]) async throws -> JSONValue {
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { throw MCPError.noToken }
+        try await ensureInitialized(token: t)
+        let result = try await rpc(token: t, method: "tools/call", params: [
+            "name": .string(name),
+            "arguments": .object(arguments)
+        ])
+        if case .bool(true) = result.dict["isError"] ?? .null {
+            let msg = result.dict["content"]?.list.first?.str(["text"]) ?? "工具调用失败"
+            throw MCPError.message(msg)
+        }
+        if let structured = result.dict["structuredContent"] {
+            return structured
+        }
+        let texts = (result.dict["content"]?.list ?? []).compactMap { item -> String? in
+            let s = item.str(["text"])
+            return s.isEmpty ? nil : s
+        }
+        for s in texts {
+            if let d = s.data(using: .utf8),
+               let v = try? JSONDecoder().decode(JSONValue.self, from: d) {
+                return v
+            }
+        }
+        if let first = texts.first {
+            return .object(["_text": .string(first)])
+        }
+        return result
+    }
+}
