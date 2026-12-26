@@ -200,14 +200,14 @@ struct CouponAssistantView: View {
                     Spacer()
                     Text("查看").font(.subheadline).fontWeight(.medium).foregroundStyle(.black)
                         .padding(.horizontal, 14).padding(.vertical, 6)
-                        .background(Color.yellow, in: Capsule())
+                        .background(Design.brandYellow, in: Capsule())
                 }
             }
             .frame(minHeight: 108)
         }
         .padding(12)
-        .background(Color.white)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .background(Design.card)
+        .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius))
         .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
         .contentShape(Rectangle())
     }
@@ -234,7 +234,7 @@ struct CouponAssistantView: View {
                 }
                 .padding(12)
             }
-            .background(Color.gray.opacity(0.06))
+            .background(Design.pageBackground)
         } else {
         List {
             Section {
