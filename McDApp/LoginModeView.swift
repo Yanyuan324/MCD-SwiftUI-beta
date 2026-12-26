@@ -118,7 +118,7 @@ struct LoginModeView: View {
                     Button {
                         refreshing = true
                         Task {
-                            await refreshCloudData()
+                            await refreshCloudData(force: true)
                             refreshing = false
                         }
                     } label: {
@@ -142,14 +142,14 @@ struct LoginModeView: View {
         }
     }
 
-    private func refreshCloudData() async {
+    private func refreshCloudData(force: Bool = false) async {
         guard wallet.configured else { return }
-        if cloudProfile { await wallet.loadCloudProfile() }
+        if cloudProfile { await wallet.loadCloudProfile(force: force) }
         if cloudWallet { await wallet.refreshWalletBalance() }
-        if cloudAddresses { await wallet.loadCloudAddresses() }
-        if cloudCoupons { await wallet.loadCloudCoupons() }
-        if cloudBadges { await wallet.loadCloudBadges() }
-        if cloudFavorites { await wallet.loadCloudFavorites(latitude: nil, longitude: nil) }
+        if cloudAddresses { await wallet.loadCloudAddresses(force: force) }
+        if cloudCoupons { await wallet.loadCloudCoupons(force: force) }
+        if cloudBadges { await wallet.loadCloudBadges(force: force) }
+        if cloudFavorites { await wallet.loadCloudFavorites(latitude: nil, longitude: nil, force: force) }
     }
 
     /// 关掉任一开关立刻清掉已读的云端数据并按原路径刷新，不留旧显示。
