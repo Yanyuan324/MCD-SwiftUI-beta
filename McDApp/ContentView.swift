@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreLocation
 
 struct Store: Identifiable {
     let id: String
@@ -6,6 +7,59 @@ struct Store: Identifiable {
     let address: String
     let storeCode: String
     let beCode: String
+    let distance: Double?
+    var distanceText: String {
+        guard let d = distance, d > 0 else { return "" }
+        return d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000)
+    }
+}
+
+@MainActor
+final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
+    @Published var location: CLLocation?
+    @Published var denied = false
+    private let manager = CLLocationManager()
+    private var continuation: CheckedContinuation<CLLocation?, Never>?
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    }
+
+    func requestOnce() async -> CLLocation? {
+        if let loc = location { return loc }
+        let status = manager.authorizationStatus
+        if status == .denied || status == .restricted { denied = true; return nil }
+        return await withCheckedContinuation { cont in
+            continuation = cont
+            if status == .notDetermined { manager.requestWhenInUseAuthorization() }
+            manager.requestLocation()
+            Task {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                if let c = self.continuation { self.continuation = nil; c.resume(returning: self.location) }
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        Task { @MainActor in
+            self.location = locations.last
+            if let c = self.continuation { self.continuation = nil; c.resume(returning: locations.last) }
+        }
+    }
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        Task { @MainActor in
+            if let c = self.continuation { self.continuation = nil; c.resume(returning: nil) }
+        }
+    }
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Task { @MainActor in
+            let s = manager.authorizationStatus
+            if s == .authorizedWhenInUse || s == .authorizedAlways { manager.requestLocation() }
+            if s == .denied || s == .restricted { self.denied = true }
+        }
+    }
 }
 
 struct Meal: Identifiable {
@@ -58,6 +112,27 @@ final class AppStore: ObservableObject {
         }
     }
 
+    static func parseStores(_ r: JSONValue) -> [Store] {
+        var found: [Store] = []
+        for arr in findArrays(r) {
+            for item in arr {
+                let code = item.str(["storeCode", "storeId", "code"])
+                let name = item.str(["storeName", "name", "restaurantName"])
+                if code.isEmpty || name.isEmpty { continue }
+                if found.contains(where: { $0.storeCode == code }) { continue }
+                found.append(Store(
+                    id: code,
+                    name: name,
+                    address: item.str(["address", "storeAddress", "addr"]),
+                    storeCode: code,
+                    beCode: item.str(["beCode"]),
+                    distance: item.field(["distance"])?.number
+                ))
+            }
+        }
+        return found.sorted { ($0.distance ?? .greatestFiniteMagnitude) < ($1.distance ?? .greatestFiniteMagnitude) }
+    }
+
     func searchStores(city: String, keyword: String) {
         run {
             var args: [String: JSONValue] = [
@@ -67,86 +142,124 @@ final class AppStore: ObservableObject {
             if !city.isEmpty { args["city"] = .string(city) }
             if !keyword.isEmpty { args["keyword"] = .string(keyword) }
             let r = try await self.client.callTool(token: self.token, name: "query-nearby-stores", arguments: args)
-            var found: [Store] = []
-            for arr in findArrays(r) {
-                for item in arr {
-                    let code = item.str(["storeCode", "storeId", "code"])
-                    let name = item.str(["storeName", "name", "restaurantName"])
-                    if code.isEmpty || name.isEmpty { continue }
-                    if found.contains(where: { $0.storeCode == code }) { continue }
-                    found.append(Store(
-                        id: code,
-                        name: name,
-                        address: item.str(["address", "storeAddress", "addr"]),
-                        storeCode: code,
-                        beCode: item.str(["beCode"])
-                    ))
+            self.stores = Self.parseStores(r)
+            if self.stores.isEmpty { self.errorText = "没找到门店，换个城市或关键词试试" }
+        }
+    }
+
+    func searchNearby(location: CLLocation, autoSelect: Bool) async {
+        busy = true
+        errorText = nil
+        defer { busy = false }
+        do {
+            let args: [String: JSONValue] = [
+                "searchType": .number(3),
+                "beType": .number(1),
+                "latitude": .number(location.coordinate.latitude),
+                "longitude": .number(location.coordinate.longitude)
+            ]
+            let r = try await client.callTool(token: token, name: "query-nearby-stores", arguments: args)
+            var found = Self.parseStores(r)
+            if found.isEmpty {
+                let placemarks = try? await CLGeocoder().reverseGeocodeLocation(location)
+                let pm = placemarks?.first
+                let city = pm?.locality ?? pm?.administrativeArea ?? ""
+                let keyword = pm?.subLocality ?? pm?.thoroughfare ?? pm?.name ?? ""
+                if !city.isEmpty && !keyword.isEmpty {
+                    let r2 = try await client.callTool(token: token, name: "query-nearby-stores", arguments: [
+                        "searchType": .number(2), "beType": .number(1),
+                        "city": .string(city), "keyword": .string(keyword)
+                    ])
+                    found = Self.parseStores(r2)
                 }
             }
-            self.stores = found
-            if found.isEmpty { self.errorText = "没找到门店，换个城市或关键词试试" }
+            stores = found
+            if found.isEmpty {
+                errorText = "附近没找到餐厅，用下面手动搜试试"
+            } else if autoSelect, let first = found.first {
+                selectedStore = first
+                cart = [:]
+                loadMenu()
+            }
+        } catch {
+            errorText = error.localizedDescription
         }
     }
 
     func loadMenu() {
         guard let store = selectedStore else { return }
         run {
-            var args: [String: JSONValue] = [
+            let args: [String: JSONValue] = [
                 "storeCode": .string(store.storeCode),
-                "orderType": .number(1)
+                "orderType": .number(1),
+                "beType": .number(1)
             ]
-            if !store.beCode.isEmpty { args["beCode"] = .string(store.beCode) }
             let r = try await self.client.callTool(token: self.token, name: "query-meals", arguments: args)
             self.meals = Self.parseMeals(r)
-            if self.meals.isEmpty { self.errorText = "菜单没解析出来，可能接口结构变了" }
+            if self.meals.isEmpty {
+                let msg = r.str(["message"])
+                let raw = r.dict["_text"]?.text ?? ""
+                self.errorText = "菜单没解析出来。" + (msg.isEmpty ? "" : "服务器说：\(msg)。") + (raw.isEmpty ? "" : "返回摘要：\(raw.prefix(300))")
+            }
         }
     }
 
     static func parseMeals(_ root: JSONValue) -> [Meal] {
+        let data = root.dict["data"] ?? root
+        let detailMap = data.dict["meals"]?.dict ?? [:]
         var out: [Meal] = []
         var seen = Set<String>()
-        func addMeal(_ item: JSONValue, category: String) {
-            let code = item.str(["productCode", "code", "mealCode", "itemCode", "id"])
-            let name = item.str(["productName", "name", "mealName", "title"])
-            if code.isEmpty || name.isEmpty || seen.contains(code) { return }
+        func makeMeal(code: String, category: String) {
+            guard !code.isEmpty, !seen.contains(code), let d = detailMap[code] else { return }
+            let name = d.str(["name", "productName", "mealName", "title"])
+            guard !name.isEmpty else { return }
             seen.insert(code)
-            let price = item.field(["price", "salePrice", "productPrice", "amount", "discountPrice"])?.number
-            let image = item.str(["imageUrl", "image", "picUrl", "pictureUrl", "imgUrl", "icon"])
-            out.append(Meal(id: code, code: code, name: name, price: price, image: image, category: category))
+            let price = d.field(["currentPrice", "price", "salePrice", "originalPrice"])?.number
+            out.append(Meal(id: code, code: code, name: name, price: price,
+                            image: d.str(["image", "imageUrl", "picUrl", "pictureUrl"]), category: category))
         }
-        func walk(_ value: JSONValue, category: String, depth: Int) {
-            guard depth < 7 else { return }
-            switch value {
-            case .object(let d):
-                let catName = value.str(["categoryName", "cateName", "groupName"])
-                let name = value.str(["name", "title"])
-                var nextCat = category
-                if !catName.isEmpty { nextCat = catName }
-                else if !name.isEmpty, d.values.contains(where: { if case .array = $0 { return true }; return false }),
-                        value.str(["productCode", "code"]).isEmpty {
-                    nextCat = name
-                }
-                addMeal(value, category: nextCat)
-                for v in d.values { walk(v, category: nextCat, depth: depth + 1) }
-            case .array(let a):
-                for v in a { walk(v, category: category, depth: depth + 1) }
-            default:
-                break
+        for cat in data.dict["categories"]?.list ?? [] {
+            let catName = cat.str(["name", "categoryName", "title"])
+            for item in cat.dict["meals"]?.list ?? [] {
+                makeMeal(code: item.str(["code", "productCode"]), category: catName.isEmpty ? "全部" : catName)
             }
         }
-        walk(root, category: "全部", depth: 0)
+        if out.isEmpty {
+            for (code, _) in detailMap { makeMeal(code: code, category: "全部") }
+        }
+        if out.isEmpty {
+            func walk(_ value: JSONValue, depth: Int) {
+                guard depth < 7 else { return }
+                switch value {
+                case .object(let d):
+                    let code = value.str(["productCode", "code", "mealCode"])
+                    let name = value.str(["productName", "name", "mealName"])
+                    if !code.isEmpty && !name.isEmpty && !seen.contains(code) {
+                        seen.insert(code)
+                        out.append(Meal(id: code, code: code, name: name,
+                                        price: value.field(["currentPrice", "price", "salePrice"])?.number,
+                                        image: value.str(["image", "imageUrl", "picUrl"]), category: "全部"))
+                    }
+                    for v in d.values { walk(v, depth: depth + 1) }
+                case .array(let a):
+                    for v in a { walk(v, depth: depth + 1) }
+                default: break
+                }
+            }
+            walk(root, depth: 0)
+        }
         return out
     }
 
     private func orderArgs() -> [String: JSONValue] {
-        var args: [String: JSONValue] = [
+        let args: [String: JSONValue] = [
             "storeCode": .string(selectedStore?.storeCode ?? ""),
             "orderType": .number(1),
+            "beType": .number(1),
             "items": .array(cartMeals.map { meal, qty in
                 .object(["productCode": .string(meal.code), "quantity": .number(Double(qty))])
             })
         ]
-        if let be = selectedStore?.beCode, !be.isEmpty { args["beCode"] = .string(be) }
         return args
     }
 
@@ -236,6 +349,7 @@ struct ContentView: View {
 
 struct OrderView: View {
     @EnvironmentObject var store: AppStore
+    @StateObject private var locationManager = LocationManager()
     @State private var city = ""
     @State private var keyword = ""
     @State private var showCart = false
@@ -250,6 +364,17 @@ struct OrderView: View {
         NavigationStack {
             List {
                 Section("选门店（到店取餐）") {
+                    Button {
+                        Task {
+                            if let loc = await locationManager.requestOnce() {
+                                await store.searchNearby(location: loc, autoSelect: false)
+                            } else {
+                                store.errorText = locationManager.denied ? "定位权限没开，去系统设置里打开，或手动搜" : "定位失败，手动搜试试"
+                            }
+                        }
+                    } label: {
+                        Label("定位找附近餐厅", systemImage: "location")
+                    }
                     TextField("城市，如：深圳", text: $city)
                     TextField("关键词，如：海岸城", text: $keyword)
                     Button("搜门店") { store.searchStores(city: city, keyword: keyword) }
@@ -264,6 +389,9 @@ struct OrderView: View {
                                     Text(s.name).foregroundStyle(.primary)
                                     if !s.address.isEmpty {
                                         Text(s.address).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    if !s.distanceText.isEmpty {
+                                        Text(s.distanceText).font(.caption).foregroundStyle(.orange)
                                     }
                                 }
                                 Spacer()
@@ -312,6 +440,12 @@ struct OrderView: View {
                     .disabled(store.cartCount == 0)
             }
             .sheet(isPresented: $showCart) { CartView() }
+            .task {
+                if store.stores.isEmpty, !store.token.isEmpty,
+                   let loc = await locationManager.requestOnce() {
+                    await store.searchNearby(location: loc, autoSelect: true)
+                }
+            }
         }
     }
 }
@@ -355,7 +489,11 @@ struct MineView: View {
             List {
                 Section("积分") {
                     if let acc = store.account {
-                        Text(AppStore.summarize(acc))
+                        let d = acc.dict["data"] ?? acc
+                        LabeledContent("可用积分", value: d.str(["availablePoint"]))
+                        LabeledContent("本月到期", value: d.str(["currentMouthExpirePoint", "currentMonthExpirePoint"]))
+                        LabeledContent("累计积分", value: d.str(["accumulativePoint"]))
+                        LabeledContent("已用积分", value: d.str(["usedPoint"]))
                     } else {
                         Text("点右上角刷新").foregroundStyle(.secondary)
                     }
@@ -371,12 +509,16 @@ struct MineView: View {
                 }
                 Section("历史订单") {
                     ForEach(Array(store.orders.enumerated()), id: \.offset) { _, item in
-                        VStack(alignment: .leading) {
-                            let title = item.str(["storeName", "orderNo", "orderId", "name"])
-                            Text(title.isEmpty ? "订单" : title)
-                            let sub = [item.str(["orderTime", "createTime", "time"]), item.str(["status", "orderStatus", "statusName"])]
-                                .filter { !$0.isEmpty }.joined(separator: " · ")
-                            if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
+                        NavigationLink {
+                            OrderDetailView(item: item)
+                        } label: {
+                            VStack(alignment: .leading) {
+                                let title = item.str(["storeName", "name"])
+                                Text(title.isEmpty ? "订单" : title)
+                                let sub = [item.str(["orderTime", "createTime", "time"]), item.str(["statusName", "status", "orderStatus"])]
+                                    .filter { !$0.isEmpty }.joined(separator: " · ")
+                                if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
+                            }
                         }
                     }
                 }
@@ -389,9 +531,54 @@ struct MineView: View {
     }
 }
 
+struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
 struct SettingsView: View {
     @EnvironmentObject var store: AppStore
     @State private var draft = ""
+    @State private var updateText: String?
+    @State private var shareURL: URL?
+    @State private var checking = false
+
+    var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+    }
+
+    func checkUpdate() {
+        checking = true
+        updateText = nil
+        Task {
+            defer { checking = false }
+            do {
+                let url = URL(string: "https://raw.githubusercontent.com/Yanyuan324/MCD-SwiftUI-beta/main/version.json")!
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                let (data, _) = try await URLSession.shared.data(for: req)
+                let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let latest = obj?["version"] as? String ?? ""
+                let ipa = obj?["ipa"] as? String ?? ""
+                if latest.isEmpty || latest == currentVersion {
+                    updateText = "已是最新版（\(currentVersion)）"
+                    return
+                }
+                updateText = "发现新版 \(latest)，正在下载…"
+                let (tmp, _) = try await URLSession.shared.download(from: URL(string: ipa)!)
+                let dest = FileManager.default.temporaryDirectory.appendingPathComponent("McDApp-\(latest).ipa")
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: tmp, to: dest)
+                updateText = "新版 \(latest) 已下载，选个签名软件打开"
+                shareURL = dest
+            } catch {
+                updateText = "检查更新失败：\(error.localizedDescription)"
+            }
+        }
+    }
     var body: some View {
         NavigationStack {
             Form {
@@ -401,6 +588,14 @@ struct SettingsView: View {
                     Text(store.token.isEmpty ? "还没保存 Token" : "已保存，存在手机本地")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                Section("版本") {
+                    Text("当前版本 \(currentVersion)")
+                    Button(checking ? "检查中…" : "检查更新") { checkUpdate() }
+                        .disabled(checking)
+                    if let updateText {
+                        Text(updateText).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Section("说明") {
                     Text("Token 在 open.mcd.cn/mcp 登录激活获取，代表你的会员身份，不要分享给任何人。")
                     Text("作者：衍远")
@@ -408,6 +603,87 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
             .onAppear { draft = store.token }
+            .sheet(item: Binding(
+                get: { shareURL.map { ShareItem(url: $0) } },
+                set: { shareURL = $0?.url }
+            )) { item in
+                ShareSheet(url: item.url)
+            }
+        }
+    }
+}
+
+
+struct ShareItem: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+
+struct OrderDetailView: View {
+    @EnvironmentObject var store: AppStore
+    let item: JSONValue
+    @State private var detail: JSONValue?
+    @State private var loading = false
+
+    var source: JSONValue { detail ?? item }
+
+    var rows: [(String, String)] {
+        let d = source.dict["data"] ?? source
+        let fields: [(String, [String])] = [
+            ("门店", ["storeName"]),
+            ("下单时间", ["orderTime", "createTime", "time"]),
+            ("状态", ["statusName", "status", "orderStatus"]),
+            ("订单号", ["orderNo", "orderId", "orderCode"]),
+            ("取餐号", ["pickupCode", "takeMealCode", "mealCode", "pickCode"]),
+            ("实付金额", ["realTotalAmount", "payAmount", "totalAmount", "amount"]),
+            ("就餐方式", ["orderTypeName", "diningType", "takeWayName"])
+        ]
+        return fields.compactMap { label, keys in
+            let v = d.str(keys)
+            return v.isEmpty ? nil : (label, v)
+        }
+    }
+
+    var mealLines: [String] {
+        let d = source.dict["data"] ?? source
+        var lines: [String] = []
+        for arr in findArrays(d) {
+            for it in arr {
+                let name = it.str(["productName", "mealName", "name"])
+                if name.isEmpty { continue }
+                let qty = it.str(["quantity", "count", "num"])
+                lines.append(qty.isEmpty ? name : "\(name) ×\(qty)")
+            }
+            if !lines.isEmpty { break }
+        }
+        return lines
+    }
+
+    var body: some View {
+        List {
+            Section("订单信息") {
+                ForEach(rows, id: \.0) { label, value in
+                    LabeledContent(label, value: value)
+                }
+                if rows.isEmpty { Text("暂无详情").foregroundStyle(.secondary) }
+            }
+            if !mealLines.isEmpty {
+                Section("餐品") {
+                    ForEach(mealLines, id: \.self) { Text($0) }
+                }
+            }
+            if loading { ProgressView() }
+        }
+        .navigationTitle("订单详情")
+        .task {
+            let orderId = item.str(["orderId", "orderNo", "orderCode"])
+            guard !orderId.isEmpty, detail == nil else { return }
+            loading = true
+            detail = try? await store.client.callTool(token: store.token, name: "query-order", arguments: [
+                "orderId": .string(orderId)
+            ])
+            loading = false
         }
     }
 }
