@@ -45,7 +45,25 @@ enum CouponFieldSupport {
         case .number(let n):
             return parseDateText(String(n))
         case .string(let s):
-            return parseDateText(s)
+            let direct = parseDateText(s)
+            if !direct.isEmpty { return direct }
+            let dates = datesInText(s)
+            return dates.last ?? ""
+        case .object:
+            for k in ["dateTime", "datetime", "time", "date", "value", "text", "endTime", "expireTime", "timestamp"] {
+                let v = value.str([k])
+                if !v.isEmpty {
+                    let parsed = parseDateText(v)
+                    if !parsed.isEmpty { return parsed }
+                }
+            }
+            return ""
+        case .array(let a):
+            for v in a {
+                let parsed = parseDateValue(v)
+                if !parsed.isEmpty { return parsed }
+            }
+            return ""
         default:
             return ""
         }
@@ -78,13 +96,30 @@ enum CouponFieldSupport {
                        "yyyy/MM/dd HH:mm", "yyyy.MM.dd HH:mm:ss", "yyyy.MM.dd HH:mm",
                        "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm",
                        "yyyy年MM月dd日 HH:mm", "yyyy年MM月dd日HH:mm",
-                       "yyyy-MM-dd", "yyyy/MM/dd", "yyyy.MM.dd", "yyyy年MM月dd日",
-                       "MM-dd HH:mm", "MM/dd HH:mm"] {
+                       "yyyy-MM-dd", "yyyy/MM/dd", "yyyy.MM.dd", "yyyy年MM月dd日"] {
             let f = DateFormatter()
             f.locale = Locale(identifier: "zh_CN")
             f.dateFormat = format
             if let d = f.date(from: text) {
                 return formatDate(d, dateOnly: !format.contains("HH"))
+            }
+        }
+        for format in ["MM月dd日 HH:mm", "MM月dd日HH:mm", "MM月dd日",
+                       "MM-dd HH:mm", "MM/dd HH:mm", "MM-dd", "MM/dd"] {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "zh_CN")
+            f.dateFormat = format
+            if let d = f.date(from: text) {
+                let cal = Calendar.current
+                var comps = cal.dateComponents([.month, .day, .hour, .minute], from: d)
+                comps.year = cal.component(.year, from: Date())
+                if var date = cal.date(from: comps) {
+                    if date < Date().addingTimeInterval(-30 * 24 * 3600),
+                       let next = cal.date(byAdding: .year, value: 1, to: date) {
+                        date = next
+                    }
+                    return formatDate(date, dateOnly: !format.contains("HH"))
+                }
             }
         }
         if text.contains("年") || text.contains("-") || text.contains("/") {
@@ -94,93 +129,180 @@ enum CouponFieldSupport {
     }
 
     static func datesInText(_ text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?"#) else { return [] }
-        let range = NSRange(text.startIndex..., in: text)
-        return regex.matches(in: text, range: range).compactMap { match in
-            guard let r = Range(match.range, in: text) else { return nil }
-            let parsed = parseDateText(String(text[r]))
-            return parsed.isEmpty ? nil : parsed
+        var out: [(Int, String)] = []
+        var keptRanges: [NSRange] = []
+        let patterns = [
+            #"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?"#,
+            #"(?<!\d)\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?"#,
+            #"(?<!\d)\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?(?!\d)"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(text.startIndex..., in: text)
+            for match in regex.matches(in: text, range: range) {
+                guard let r = Range(match.range, in: text) else { continue }
+                let raw = String(text[r])
+                if keptRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) { continue }
+                let parsed = parseDateText(raw)
+                if !parsed.isEmpty {
+                    out.append((match.range.location, parsed))
+                    keptRanges.append(match.range)
+                }
+            }
         }
+        return out.sorted { $0.0 < $1.0 }.map { $0.1 }
     }
 
     static func times(_ item: JSONValue, desc: String = "") -> (usable: String, expire: String) {
-        let beginKeys: Set<String> = [
-            "validstarttime", "validbegintime", "validstartdate", "validfrom", "validfromtime",
-            "begintime", "begindate", "starttime", "startdate", "startdatetime", "starttimestamp",
-            "begintimestamp", "effectivetime", "effectivestarttime", "effectivestartdate",
-            "usablestarttime", "usablebegintime", "usestarttime", "usebegintime",
-            "availablestarttime", "availablefrom", "fromtime", "fromdate", "couponstarttime",
-            "gettime", "receivetime", "createtime", "issuedtime", "granttime"
+        let beginKeys = [
+            "validstarttime", "validbegintime", "validstartdate", "validstartdatetime",
+            "effectivestarttime", "effectivestartdate", "usablestarttime", "usablebegintime",
+            "usestarttime", "usebegintime", "availablestarttime", "availablebegintime",
+            "couponstarttime", "startvalidtime", "beginvalidtime",
+            "starttime", "startdate", "startdatetime", "starttimestamp",
+            "begintime", "begindate", "begindatetime", "begintimestamp",
+            "validfrom", "validfromtime", "validfromdate", "availablefrom", "fromtime", "fromdate",
+            "effectivetime", "effectivedate",
+            "gettime", "receivetime", "receivedtime", "createtime", "issuedtime", "granttime", "bindtime"
         ]
-        let endKeys: Set<String> = [
-            "validendtime", "validenddate", "validto", "validtotime", "validuntil", "validityendtime",
-            "endtime", "enddate", "enddatetime", "endtimestamp", "finishtime", "finishdate",
-            "expiretime", "expiredate", "expirytime", "expirydate", "expirationtime", "expirationdate",
-            "usableendtime", "useendtime", "availableendtime", "availableto", "totime", "todate",
-            "invalidtime", "invaliddate", "deadline", "deadlinetime", "lastusetime", "couponendtime",
-            "expiretimestamp", "expirytimestamp"
+        let endKeys = [
+            "validendtime", "validenddate", "validenddatetime", "validityendtime", "validityenddate",
+            "expiretime", "expiredate", "expiredatetime", "expiretimestamp",
+            "expirytime", "expirydate", "expirydatetime", "expirytimestamp",
+            "expirationtime", "expirationdate", "expirationdatetime",
+            "couponendtime", "couponexpiretime", "couponexpirytime", "couponvalidendtime",
+            "usableendtime", "usableenddate", "useendtime", "useenddate",
+            "availableendtime", "availableenddate", "effectiveendtime", "effectiveenddate",
+            "endvalidtime", "lastvalidtime", "lastusetime", "finalusetime",
+            "endtime", "enddate", "enddatetime", "endtimestamp",
+            "finishtime", "finishdate", "finishdatetime",
+            "validto", "validtotime", "validtodate", "validuntil", "validuntildate",
+            "availableto", "totime", "todate", "todatetime",
+            "invalidtime", "invaliddate", "invaliddatetime",
+            "deadline", "deadlinetime", "deadlinedate",
+            "duetime", "duedate", "overduetime", "overtime",
+            "closetime", "closedate", "stoptime", "stopdate", "disabletime", "offtime",
+            "到期时间", "到期日", "截止时间", "截止日期", "有效期至", "过期时间"
         ]
-        let rangeKeys: Set<String> = [
-            "validperiod", "validityperiod", "validtime", "validitytime", "validity", "usetime",
-            "usabletime", "effectivetimeperiod", "effectiveperiod", "availabletime", "timerange",
-            "daterange", "period", "validitytext", "validtext", "usabletimetext", "usetimetext",
-            "timetext", "datetext", "expiretext", "expirytext"
+        let rangeKeys = [
+            "datetimetext", "datetime", "validperiod", "validityperiod", "validtime", "validitytime",
+            "validity", "validdate", "effectivedate", "effectivetimeperiod", "effectiveperiod",
+            "usetime", "usedate", "usabletime", "usabledate", "availabletime", "availabledate",
+            "timerange", "daterange", "period", "validitytext", "validtext", "validdesc",
+            "usabletimetext", "usetimetext", "timetext", "datetext", "timedesc", "datedesc",
+            "expiretext", "expirytext", "validityinfo", "timeinfo", "dateinfo",
+            "tradetimedesc", "tradetime",
+            "有效期", "可用时间", "使用时间", "有效时间", "使用期限"
         ]
-        var begin = ""
-        var end = ""
-        var rangeText = ""
+        var fields: [String: [JSONValue]] = [:]
+        var allStrings: [String] = []
         var remainText = ""
         walk(item) { key, value in
-            if begin.isEmpty, beginKeys.contains(key) {
-                begin = parseDateValue(value)
-            }
-            if end.isEmpty, endKeys.contains(key) {
-                end = parseDateValue(value)
-            }
-            if rangeText.isEmpty, rangeKeys.contains(key) {
-                switch value {
-                case .string(let s):
-                    let dates = datesInText(s)
-                    if dates.count >= 2 {
-                        if begin.isEmpty { begin = dates[0] }
-                        if end.isEmpty { end = dates[1] }
-                    } else if dates.count == 1 {
-                        if end.isEmpty { end = dates[0] }
-                    } else if !s.trimmingCharacters(in: .whitespaces).isEmpty {
-                        rangeText = s
-                    }
-                case .array(let a):
-                    let dates = a.map { parseDateValue($0) }.filter { !$0.isEmpty }
-                    if dates.count >= 2 {
-                        if begin.isEmpty { begin = dates[0] }
-                        if end.isEmpty { end = dates[1] }
-                    } else if dates.count == 1, end.isEmpty {
-                        end = dates[0]
-                    }
-                case .object:
-                    let b = value.str(["startTime", "beginTime", "start", "from", "startDate", "beginDate"])
-                    let e = value.str(["endTime", "finishTime", "end", "to", "endDate", "expireTime", "expiryTime"])
-                    if begin.isEmpty { begin = parseDateText(b) }
-                    if end.isEmpty { end = parseDateText(e) }
-                default:
-                    break
-                }
-            }
+            fields[key, default: []].append(value)
+            if case .string(let str) = value, !str.isEmpty { allStrings.append(str) }
             if remainText.isEmpty,
-               ["remaindays", "remainingdays", "daysleft", "expiredays", "validdays", "leftdays"].contains(key),
+               ["remaindays", "remainingdays", "daysleft", "expiredays", "validdays", "leftdays", "remainvaliddays"].contains(key),
                let n = value.number, n >= 0 {
                 remainText = "还剩 \(Int(n)) 天"
             }
         }
+        func firstParsed(_ keys: [String]) -> String {
+            for k in keys {
+                for v in fields[k] ?? [] {
+                    let parsed = parseDateValue(v)
+                    if !parsed.isEmpty { return parsed }
+                }
+            }
+            return ""
+        }
+        var begin = firstParsed(beginKeys)
+        var end = firstParsed(endKeys)
+        var rangeText = ""
+        for k in rangeKeys where begin.isEmpty || end.isEmpty {
+            for v in fields[k] ?? [] {
+                switch v {
+                case .string(let str):
+                    let dates = datesInText(str)
+                    if dates.count >= 2 {
+                        if begin.isEmpty { begin = dates.first ?? "" }
+                        if end.isEmpty { end = dates.last ?? "" }
+                    } else if dates.count == 1 {
+                        if end.isEmpty { end = dates[0] }
+                    } else if rangeText.isEmpty, !str.trimmingCharacters(in: .whitespaces).isEmpty {
+                        rangeText = str
+                    }
+                case .array(let a):
+                    let dates = a.map { parseDateValue($0) }.filter { !$0.isEmpty }
+                    if dates.count >= 2 {
+                        if begin.isEmpty { begin = dates.first ?? "" }
+                        if end.isEmpty { end = dates.last ?? "" }
+                    } else if dates.count == 1, end.isEmpty {
+                        end = dates[0]
+                    }
+                case .object:
+                    if begin.isEmpty {
+                        begin = parseDateText(v.str(["startTime", "beginTime", "start", "from", "startDate", "beginDate", "validStartTime"]))
+                    }
+                    if end.isEmpty {
+                        end = parseDateText(v.str(["endTime", "finishTime", "end", "to", "endDate", "expireTime", "expiryTime", "validEndTime"]))
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        if end.isEmpty {
+            let endHints = ["expire", "expiry", "expiration", "deadline", "due", "invalid", "overdue"]
+            let endParts = ["end", "finish", "close", "stop", "until", "last"]
+            for (key, values) in fields {
+                let looksEnd = endHints.contains(where: { key.contains($0) })
+                    || (endParts.contains(where: { key.contains($0) })
+                        && (key.contains("time") || key.contains("date") || key.contains("day")))
+                guard looksEnd else { continue }
+                for v in values {
+                    let parsed = parseDateValue(v)
+                    if !parsed.isEmpty { end = parsed; break }
+                }
+                if !end.isEmpty { break }
+            }
+        }
+        if begin.isEmpty {
+            for (key, values) in fields {
+                let looksBegin = (key.contains("start") || key.contains("begin") || key.contains("from"))
+                    && (key.contains("time") || key.contains("date") || key.contains("day"))
+                guard looksBegin else { continue }
+                for v in values {
+                    let parsed = parseDateValue(v)
+                    if !parsed.isEmpty { begin = parsed; break }
+                }
+                if !begin.isEmpty { break }
+            }
+        }
         if begin.isEmpty || end.isEmpty {
-            let dates = datesInText(desc)
-            if dates.count >= 2 {
-                if begin.isEmpty { begin = dates[0] }
-                if end.isEmpty { end = dates[1] }
-            } else if dates.count == 1, end.isEmpty,
-                      desc.contains("截止") || desc.contains("到期") || desc.contains("有效期") || desc.contains("至") {
-                end = dates[0]
+            var texts = allStrings
+            if !desc.isEmpty { texts.append(desc) }
+            for text in texts {
+                let dates = datesInText(text)
+                guard !dates.isEmpty else { continue }
+                let hasExpireHint = text.contains("到期") || text.contains("截止") || text.contains("过期")
+                    || text.contains("有效期") || text.contains("expire") || text.contains("valid")
+                if dates.count >= 2, hasExpireHint || text.contains("至") || text.contains("到") || text.contains("-") || text.contains("~") {
+                    if begin.isEmpty { begin = dates.first ?? "" }
+                    if end.isEmpty { end = dates.last ?? "" }
+                } else if dates.count == 1, end.isEmpty, hasExpireHint {
+                    end = dates[0]
+                }
+                if !begin.isEmpty && !end.isEmpty { break }
+            }
+        }
+        if end.isEmpty, !remainText.isEmpty, !begin.isEmpty {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "zh_CN")
+            f.dateFormat = begin.count > 10 ? "yyyy-MM-dd HH:mm" : "yyyy-MM-dd"
+            if let base = f.date(from: begin),
+               let days = Int(remainText.filter { $0.isNumber }),
+               let expiry = Calendar.current.date(byAdding: .day, value: days, to: base) {
+                end = formatDate(expiry, dateOnly: begin.count <= 10)
             }
         }
         var usable = rangeText
