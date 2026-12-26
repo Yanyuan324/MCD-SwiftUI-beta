@@ -676,13 +676,23 @@ struct OrderDetailView: View {
             Button("不取消了", role: .cancel) {}
         }
         .task {
-            guard !order.orderId.isEmpty, detail == nil else { return }
-            loading = true
-            detail = try? await store.client.callTool(token: store.token, name: "query-order", arguments: [
-                "orderId": .string(order.orderId)
-            ])
-            loading = false
+            guard detail == nil else { return }
+            await refreshDetail()
         }
+        .onChange(of: store.payReturnRefreshToken) { _, _ in
+            Task { await refreshDetail() }
+        }
+    }
+
+    func refreshDetail() async {
+        guard !order.orderId.isEmpty else { return }
+        loading = true
+        if let fresh = try? await store.client.callTool(token: store.token, name: "query-order", arguments: [
+            "orderId": .string(order.orderId)
+        ]) {
+            detail = fresh
+        }
+        loading = false
     }
 }
 
