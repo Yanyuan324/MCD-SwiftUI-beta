@@ -5438,7 +5438,7 @@ struct ReservationTagView: View {
                 .shadow(color: .black.opacity(0.06), radius: 4, y: 2)
             }
             .buttonStyle(PressScaleButtonStyle())
-            .accessibilityLabel(text == "预约" ? "预约" : "已预约 \\(text)，点这里修改")
+            .accessibilityLabel(text == "预约" ? "预约" : "已预约 \(text)，点这里修改")
         }
     }
 }
@@ -5521,7 +5521,7 @@ struct ReservationView: View {
                                         start: window.start, end: window.end).icon)
                                         .foregroundStyle(.orange)
                                     Text(window.periodName).font(.headline)
-                                    Text("\\(window.start.formatted(date: .omitted, time: .shortened))–\\(window.end.formatted(date: .omitted, time: .shortened))")
+                                    Text("\(window.start.formatted(date: .omitted, time: .shortened))–\(window.end.formatted(date: .omitted, time: .shortened))")
                                         .font(.caption).foregroundStyle(.secondary)
                                         .monospacedDigit()
                                 }
