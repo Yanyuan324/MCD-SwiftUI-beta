@@ -6777,6 +6777,7 @@ struct MineView: View {
     @EnvironmentObject var store: AppStore
     @ObservedObject var wallet = McdNativeWalletBridge.shared
     @AppStorage(LoginMode.profileKey) private var cloudProfileEnabled = false
+    @AppStorage(LoginMode.badgesKey) private var cloudBadgesEnabled = false
     @AppStorage("customNickname") private var nickname = "麦当当用户"
     @AppStorage("customAvatar") private var avatarData = Data()
     @State private var photoItem: PhotosPickerItem?
@@ -6889,6 +6890,20 @@ struct MineView: View {
                     } label: {
                         Label("我的订单", systemImage: "list.bullet.rectangle")
                     }
+                    if cloudBadgesEnabled {
+                        NavigationLink {
+                            BadgesView()
+                        } label: {
+                            HStack {
+                                Label("我的徽章", systemImage: "rosette")
+                                Spacer()
+                                if let summary = wallet.cloudBadges {
+                                    Text("已点亮 \(summary.activatedCount)/\(summary.totalCount)")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
                     NavigationLink {
                         AddressManageView()
                     } label: {
@@ -6948,10 +6963,13 @@ struct MineView: View {
             if !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.busy {
                 store.loadPoints()
             }
-            if cloudProfileEnabled {
+            if cloudProfileEnabled || cloudBadgesEnabled {
                 Task {
                     await wallet.loadConfiguration()
-                    if wallet.configured { await wallet.loadCloudProfile() }
+                    if wallet.configured {
+                        if cloudProfileEnabled { await wallet.loadCloudProfile() }
+                        if cloudBadgesEnabled { await wallet.loadCloudBadges() }
+                    }
                 }
             }
         }
