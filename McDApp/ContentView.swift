@@ -2,6 +2,7 @@ import SwiftUI
 import CoreLocation
 import UIKit
 import PhotosUI
+import McdPayKit
 
 struct PressScaleButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -59,6 +60,7 @@ struct Store: Identifiable {
     // 门店接口 reservationTimeOptions：如「早餐(05:14至10:15),午餐(10:44至14:15)」，各店时间不同
     var periodOptions: [StorePeriodOption] = []
     var reservation: Bool = false
+    var isFavorite: Bool = false
     var distanceText: String {
         guard let d = distance, d > 0 else { return "" }
         return d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000)
@@ -401,7 +403,9 @@ final class AppStore: ObservableObject {
         }
     }
     @Published var busy = false
-    @Published var errorText: String?
+    @Published var errorText: String? {
+        didSet { if let errorText { AppLog.log("error", errorText) } }
+    }
     @Published var priceText: String?
     @Published var payURL: URL?
     @Published var payRequest: PayRequest?
@@ -1009,6 +1013,27 @@ final class AppStore: ObservableObject {
         return found.sorted { ($0.distance ?? .greatestFiniteMagnitude) < ($1.distance ?? .greatestFiniteMagnitude) }
     }
 
+    /// 登录模式收藏餐厅：官方收藏的店在选餐厅列表里排前面并标星，
+    /// 只标记 MCP 列表里已有的店，不拿云端数据直接下单。
+    func markFavoriteStores() {
+        guard LoginMode.enabled(LoginMode.favoritesKey) else { return }
+        Task {
+            let wallet = McdNativeWalletBridge.shared
+            await wallet.loadConfiguration()
+            guard wallet.configured else { return }
+            await wallet.loadCloudFavorites(
+                latitude: currentLocation?.coordinate.latitude,
+                longitude: currentLocation?.coordinate.longitude)
+            let codes = Set(wallet.cloudFavorites.filter { $0.beType == 1 }.map(\.storeCode))
+            guard !codes.isEmpty else { return }
+            stores = stores.map { store in
+                var copy = store
+                copy.isFavorite = codes.contains(store.storeCode)
+                return copy
+            }
+        }
+    }
+
     func searchStores(city: String, keyword: String) {
         run {
             var args: [String: JSONValue] = [
@@ -1019,6 +1044,7 @@ final class AppStore: ObservableObject {
             if !keyword.isEmpty { args["keyword"] = .string(keyword) }
             let r = try await self.client.callTool(token: self.token, name: "query-nearby-stores", arguments: args)
             self.stores = Self.parseStores(r)
+            self.markFavoriteStores()
             if self.stores.isEmpty { self.errorText = "没找到门店，换个城市或关键词试试" }
         }
     }
@@ -1051,6 +1077,7 @@ final class AppStore: ObservableObject {
                 }
             }
             stores = found
+            markFavoriteStores()
             if found.isEmpty {
                 errorText = "附近没找到餐厅，点右上角放大镜手动搜"
                 return false
@@ -1319,6 +1346,35 @@ final class AppStore: ObservableObject {
                         latitude: item.field(["latitude", "lat", "addressLatitude", "poiLatitude", "y"])?.number,
                         longitude: item.field(["longitude", "lng", "lon", "addressLongitude", "poiLongitude", "x"])?.number,
                         detailAddress: rawDetail))
+                }
+            }
+            // 登录模式开着时合并官方账号地址：同 id 用 MCP 的下单 id，
+            // 云端补坐标；云端独有的也显示，坐标让距离排序真正生效。
+            if LoginMode.enabled(LoginMode.addressesKey) {
+                let wallet = McdNativeWalletBridge.shared
+                await wallet.loadConfiguration()
+                if wallet.configured {
+                    await wallet.loadCloudAddresses()
+                    for cloud in wallet.cloudAddresses {
+                        if let index = found.firstIndex(where: { $0.id == cloud.id }) {
+                            if found[index].latitude == nil { found[index].latitude = cloud.latitude }
+                            if found[index].longitude == nil { found[index].longitude = cloud.longitude }
+                        } else if !found.contains(where: {
+                            $0.phone == cloud.phone && !$0.phone.isEmpty
+                                && ((!cloud.address.isEmpty && $0.fullAddress.contains(cloud.address)) || (!cloud.displayText.isEmpty && cloud.displayText.contains($0.fullAddress)))
+                        }) {
+                            found.append(DeliveryAddress(
+                                id: cloud.id,
+                                fullAddress: cloud.displayText.isEmpty
+                                    ? [cloud.cityName, cloud.address, cloud.detail].filter { !$0.isEmpty }.joined()
+                                    : cloud.displayText,
+                                contactName: cloud.name,
+                                phone: cloud.phone,
+                                latitude: cloud.latitude,
+                                longitude: cloud.longitude,
+                                detailAddress: cloud.detail.isEmpty ? nil : cloud.detail))
+                        }
+                    }
                 }
             }
             allAddresses = found
@@ -1798,9 +1854,95 @@ final class AppStore: ObservableObject {
             loadStoreCoupons(force: true)
             await applyPendingCouponIfNeeded()
             scheduleCartQuoteRefresh()
+            supplementCloudMenu()
         }
     }
 
+
+    /// 登录模式菜单补全：MCP 菜单先上屏，官方菜单异步合并。
+    /// 已有餐品只补图片/价格/原价，不覆盖 MCP 价格；云端独有且未售罄的
+    /// 餐品追加到同名分类。失败静默，不影响点餐。
+    func supplementCloudMenu() {
+        guard LoginMode.enabled(LoginMode.menuKey), let store = selectedStore else { return }
+        let storeCode = store.storeCode
+        let delivery = isDelivery
+        let effective = reservationDate ?? Date()
+        let periodName = currentMealPeriod?.name ?? ""
+        let dayPart: Int
+        switch periodName {
+        case "早餐": dayPart = 1
+        case "午餐": dayPart = 2
+        case "下午茶": dayPart = 3
+        case "夜市", "晚餐": dayPart = 4
+        case "宵夜": dayPart = 5
+        default:
+            let hour = Calendar.current.component(.hour, from: effective)
+            dayPart = hour < 10 ? 1 : hour < 14 ? 2 : hour < 17 ? 3 : hour < 22 ? 4 : 5
+        }
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "zh_CN")
+        dateFormatter.dateFormat = "yyyy-MM-dd"
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = Locale(identifier: "zh_CN")
+        timeFormatter.dateFormat = "HH:mm"
+        let dateText = dateFormatter.string(from: effective)
+        let timeText = timeFormatter.string(from: effective)
+        Task {
+            let wallet = McdNativeWalletBridge.shared
+            await wallet.loadConfiguration()
+            guard wallet.configured else { return }
+            await wallet.loadCloudMenu(
+                storeCode: storeCode, date: dateText, time: timeText,
+                dayPartCode: dayPart, orderType: delivery ? 2 : 1)
+            guard selectedStore?.storeCode == storeCode, isDelivery == delivery,
+                  !wallet.cloudMenuCategories.isEmpty else { return }
+            var merged = meals
+            var indexByCode: [String: Int] = [:]
+            for (index, meal) in merged.enumerated() where indexByCode[meal.code] == nil {
+                indexByCode[meal.code] = index
+            }
+            var changed = false
+            for category in wallet.cloudMenuCategories {
+                let categoryName = category.name.replacingOccurrences(of: "\n", with: "")
+                for product in category.products {
+                    if let index = indexByCode[product.code] {
+                        let meal = merged[index]
+                        let image = meal.image.isEmpty ? product.imageURL : meal.image
+                        let price = meal.price ?? product.priceCents.map { Double($0) / 100 }
+                        let original = meal.originalPrice
+                            ?? product.separatePriceCents.map { Double($0) / 100 }
+                        if image != meal.image || price != meal.price || original != meal.originalPrice {
+                            merged[index] = Meal(
+                                id: meal.id, code: meal.code, name: meal.name, price: price,
+                                image: image, category: meal.category, tags: meal.tags,
+                                originalPrice: original)
+                            changed = true
+                        }
+                    } else if !product.sellout, let cents = product.priceCents {
+                        merged.append(Meal(
+                            id: categoryName + "|" + product.code,
+                            code: product.code, name: product.name,
+                            price: Double(cents) / 100,
+                            image: product.imageURL,
+                            category: categoryName,
+                            tags: [],
+                            originalPrice: product.separatePriceCents.map { Double($0) / 100 }))
+                        indexByCode[product.code] = merged.count - 1
+                        changed = true
+                    }
+                }
+            }
+            if changed { meals = merged }
+            var catImgs = categoryImages
+            for category in wallet.cloudMenuCategories {
+                let name = category.name.replacingOccurrences(of: "\n", with: "")
+                if catImgs[name] == nil, !category.imageURL.isEmpty {
+                    catImgs[name] = normalizeImageURL(category.imageURL)
+                }
+            }
+            categoryImages = catImgs
+        }
+    }
 
     // MARK: - 预览图补图（参考餐厅图库 + exact 子项图）
 
@@ -3294,14 +3436,93 @@ final class AppStore: ObservableObject {
         }
     }
 
+    static func cloudOrderJSON(_ order: McdCloudOrder) -> JSONValue {
+        .object([
+            "orderId": .string(order.orderId),
+            "storeName": .string(order.storeName),
+            "storeCode": .string(order.storeCode),
+            "beCode": .string(order.beCode),
+            "beType": .number(Double(order.beType)),
+            "orderType": .number(Double(order.orderType)),
+            "categoryName": .string(order.categoryName),
+            "orderStatus": .string(order.statusText),
+            "createTime": .string(order.createTime),
+            "realTotalAmount": .number(Double(order.amountYuanText) ?? 0),
+            "_source": .string("cloud"),
+            "orderProductList": .array(order.products.map { product in
+                .object([
+                    "productCode": .string(product.code),
+                    "productName": .string(product.name),
+                    "quantity": .number(Double(product.quantity)),
+                    "price": .number(Double(product.priceYuanText) ?? 0),
+                    "realSubtotal": .number(Double(product.priceYuanText) ?? 0),
+                    "productImage": .string(product.imageURL),
+                    "comboItemList": .array(product.comboNames.map {
+                        .object(["name": .string($0)])
+                    }),
+                ])
+            }),
+        ])
+    }
+
+    /// MCP recent orders win field-for-field; cloud pages fill the history.
+    /// Cloud summaries stay in memory only, never in the local cache.
+    func mergeCloudOrders(fresh: [JSONValue]) -> [JSONValue] {
+        var seen = Set<String>()
+        var merged: [JSONValue] = []
+        for item in fresh {
+            let oid = parseOrder(item).orderId
+            guard !oid.isEmpty, seen.insert(oid).inserted else { continue }
+            merged.append(item)
+        }
+        for order in McdNativeWalletBridge.shared.cloudOrders where seen.insert(order.orderId).inserted {
+            merged.append(Self.cloudOrderJSON(order))
+        }
+        for item in Self.cachedOrderHistory() {
+            let oid = parseOrder(item).orderId
+            guard !oid.isEmpty, seen.insert(oid).inserted else { continue }
+            merged.append(item)
+        }
+        return merged.sorted { parseOrder($0).createTime > parseOrder($1).createTime }
+    }
+
     func loadOrders() {
         run {
-            let fresh = try await self.fetchRecentOrders()
-            self.orders = self.mergeOrderHistory(fresh)
+            var fresh: [JSONValue] = []
+            if !self.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fresh = (try? await self.fetchRecentOrders()) ?? []
+                if !fresh.isEmpty { _ = self.mergeOrderHistory(fresh) }
+            }
+            if LoginMode.enabled(LoginMode.ordersKey) {
+                let wallet = McdNativeWalletBridge.shared
+                await wallet.loadConfiguration()
+                if wallet.configured {
+                    await wallet.loadCloudOrders(reset: !wallet.cloudOrderLoaded)
+                    if wallet.cloudOrderLoaded {
+                        self.orders = self.mergeCloudOrders(fresh: fresh)
+                        return
+                    }
+                }
+            }
+            if !fresh.isEmpty {
+                self.orders = self.mergeOrderHistory(fresh)
+            }
             let missing = self.orders.flatMap { parseOrder($0).products }
                 .filter { $0.image.isEmpty && !$0.code.isEmpty }
                 .map { (code: $0.code, name: $0.name) }
             self.prefetchExactMealImages(missing)
+        }
+    }
+
+    func loadMoreCloudOrders() {
+        guard LoginMode.enabled(LoginMode.ordersKey) else { return }
+        Task {
+            let wallet = McdNativeWalletBridge.shared
+            await wallet.loadCloudOrders(reset: false)
+            if wallet.cloudOrderLoaded {
+                let fresh = self.orders.filter { $0.dict["_source"]?.text != "cloud" }
+                self.orders = self.mergeCloudOrders(fresh: fresh)
+            }
         }
     }
 
@@ -3867,7 +4088,7 @@ struct StorePickerView: View {
                 }
                 if !store.stores.isEmpty {
                     Section("附近餐厅") {
-                        ForEach(store.stores) { s in
+                        ForEach(store.stores.sorted { ($0.isFavorite ? 0 : 1) < ($1.isFavorite ? 0 : 1) }) { s in
                             Button {
                                 store.notePickupStoreChanged(to: s.storeCode)
                                 store.selectedStore = s
@@ -3877,7 +4098,13 @@ struct StorePickerView: View {
                             } label: {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading) {
-                                        Text(s.name).foregroundStyle(.primary)
+                                        HStack(spacing: 4) {
+                                            Text(s.name).foregroundStyle(.primary)
+                                            if s.isFavorite {
+                                                Image(systemName: "star.fill")
+                                                    .font(.caption).foregroundStyle(.orange)
+                                            }
+                                        }
                                         if !s.address.isEmpty {
                                             Text(s.address).font(.caption).foregroundStyle(.secondary)
                                         }
@@ -3920,7 +4147,7 @@ struct SearchStoresView: View {
             }
             if !store.stores.isEmpty {
                 Section("餐厅") {
-                    ForEach(store.stores) { s in
+                    ForEach(store.stores.sorted { ($0.isFavorite ? 0 : 1) < ($1.isFavorite ? 0 : 1) }) { s in
                         Button {
                             store.notePickupStoreChanged(to: s.storeCode)
                             store.selectedStore = s
@@ -3930,7 +4157,13 @@ struct SearchStoresView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading) {
-                                    Text(s.name).foregroundStyle(.primary)
+                                    HStack(spacing: 4) {
+                                        Text(s.name).foregroundStyle(.primary)
+                                        if s.isFavorite {
+                                            Image(systemName: "star.fill")
+                                                .font(.caption).foregroundStyle(.orange)
+                                        }
+                                    }
                                     if !s.address.isEmpty {
                                         Text(s.address).font(.caption).foregroundStyle(.secondary)
                                     }
@@ -6541,6 +6774,8 @@ struct CoinStackIcon: View {
 
 struct MineView: View {
     @EnvironmentObject var store: AppStore
+    @ObservedObject var wallet = McdNativeWalletBridge.shared
+    @AppStorage(LoginMode.profileKey) private var cloudProfileEnabled = true
     @AppStorage("customNickname") private var nickname = "麦当当用户"
     @AppStorage("customAvatar") private var avatarData = Data()
     @State private var photoItem: PhotosPickerItem?
@@ -6549,10 +6784,23 @@ struct MineView: View {
     @State private var draftNickname = ""
     @State private var showLottery = false
     private var pointsText: String {
+        if cloudProfileEnabled, let points = wallet.cloudProfile?.pointsText, !points.isEmpty {
+            return points
+        }
         guard let acc = store.account else { return "--" }
         let d = acc.dict["data"] ?? acc
         let v = d.str(["availablePoint"])
         return v.isEmpty ? "--" : v
+    }
+    private var displayNickname: String {
+        if cloudProfileEnabled, let name = wallet.cloudProfile?.nickname, !name.isEmpty {
+            return name
+        }
+        return nickname.isEmpty ? "麦当当用户" : nickname
+    }
+    private var cloudAvatarURL: URL? {
+        guard cloudProfileEnabled, let raw = wallet.cloudProfile?.avatarURL, !raw.isEmpty else { return nil }
+        return URL(string: normalizeImageURL(raw))
     }
 
     var body: some View {
@@ -6562,7 +6810,16 @@ struct MineView: View {
                     HStack(spacing: 14) {
                         Button { showPhotoPicker = true } label: {
                             ZStack(alignment: .bottomTrailing) {
-                                if let img = UIImage(data: avatarData) {
+                                if let cloudAvatarURL {
+                                    AsyncImage(url: cloudAvatarURL) { img in
+                                        img.resizable().scaledToFill()
+                                    } placeholder: {
+                                        Image(systemName: "person.crop.circle.fill")
+                                            .resizable().foregroundStyle(.gray)
+                                    }
+                                    .frame(width: 64, height: 64)
+                                    .clipShape(Circle())
+                                } else if let img = UIImage(data: avatarData) {
                                     Image(uiImage: img)
                                         .resizable().scaledToFill()
                                         .frame(width: 64, height: 64)
@@ -6589,7 +6846,7 @@ struct MineView: View {
                                 showEditNickname = true
                             } label: {
                                 HStack(spacing: 5) {
-                                    Text(nickname.isEmpty ? "麦当当用户" : nickname)
+                                    Text(displayNickname)
                                         .font(.title2.bold())
                                     Image(systemName: "pencil")
                                         .font(.caption.bold())
@@ -6646,6 +6903,11 @@ struct MineView: View {
                     } label: {
                         Label("设置", systemImage: "gearshape")
                     }
+                    NavigationLink {
+                        DeveloperModeView()
+                    } label: {
+                        Label("开发者模式", systemImage: "hammer")
+                    }
                 }
             }
             .navigationTitle("我的")
@@ -6684,6 +6946,12 @@ struct MineView: View {
             // 点底栏「我的」进入页面时自动刷新一次账号/积分
             if !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.busy {
                 store.loadPoints()
+            }
+            if cloudProfileEnabled {
+                Task {
+                    await wallet.loadConfiguration()
+                    if wallet.configured { await wallet.loadCloudProfile() }
+                }
             }
         }
     }
@@ -6724,15 +6992,15 @@ struct SettingsView: View {
         Form {
                 Section {
                     NavigationLink {
-                        McdNativeAccountView(wallet: nativeWallet)
+                        LoginModeView()
                     } label: {
-                        Label("官方账号登录", systemImage: "person.badge.key")
+                        Label("登录模式", systemImage: "person.badge.key")
                     }
                     Text(nativeWallet.configured ? "官方账号已登录，会话保存在本机。" : nativeWallet.loginAvailable ? "官方登录组件已就绪，点上方进入登录。" : nativeWallet.activationAvailable ? "点上方输入一次激活码即可启用官方登录。" : "点上方查看官方账号状态。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } header: {
-                    Text("麦当劳官方账号")
+                    Text("登录模式")
                 }
                 Section {
 
