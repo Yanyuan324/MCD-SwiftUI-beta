@@ -10,3 +10,5 @@
 
 ## 编译
 推到 main 后 GitHub Actions 自动用 XcodeGen + xcodebuild 编译未签名 IPA。
+
+作者：衍远
