@@ -1683,6 +1683,7 @@ struct SettingsView: View {
     @State private var cacheText = "无"
     @State private var checking = false
     @State private var showToken = true
+    @AppStorage("hideMascot") private var hideMascot = false
 
     // 亲眼可见的验证：临时目录里更新包还剩多少
     func refreshCache() {
@@ -1759,6 +1760,9 @@ struct SettingsView: View {
                     Text("MCP Token")
                 } footer: {
                     Text("Token 在 [open.mcd.cn/mcp](https://open.mcd.cn/mcp) 登录激活获取，代表你的会员身份，不要分享给任何人。")
+                }
+                Section("显示") {
+                    Toggle("关闭看板娘显示", isOn: $hideMascot)
                 }
                 Section("版本") {
                     Text("当前版本 \(currentVersion)")
