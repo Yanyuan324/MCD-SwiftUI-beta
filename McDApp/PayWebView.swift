@@ -23,14 +23,16 @@ func mcdCashierURL(orderId: String) -> URL? {
 
 /// 立即打开麦当劳 App 该订单收银台；没装 App 或打不开时走 fallback（二维码页）。
 @MainActor
-func openMcdCashier(orderId: String, fallback: @escaping @MainActor () -> Void) {
+func openMcdCashier(orderId: String, onOpened: (@MainActor () -> Void)? = nil, fallback: @escaping @MainActor () -> Void) {
     guard let url = mcdCashierURL(orderId: orderId),
           UIApplication.shared.canOpenURL(url) else {
         fallback()
         return
     }
     UIApplication.shared.open(url, options: [:]) { ok in
-        if !ok { Task { @MainActor in fallback() } }
+        Task { @MainActor in
+            if ok { onOpened?() } else { fallback() }
+        }
     }
 }
 
@@ -40,6 +42,7 @@ func orderIdFromPayURL(_ url: URL) -> String {
 }
 
 struct PaySheetView: View {
+    @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     @Environment(\.openURL) var openURL
     let url: URL
@@ -75,7 +78,7 @@ struct PaySheetView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
                 Button("打开麦当劳 App 付款") {
-                    openMcdCashier(orderId: orderIdFromPayURL(url)) { openURL(jumpURL) }
+                    openMcdCashier(orderId: orderIdFromPayURL(url), onOpened: { store.markPayJump() }) { openURL(jumpURL) }
                 }
                     .buttonStyle(.borderedProminent)
                     .tint(.yellow)
