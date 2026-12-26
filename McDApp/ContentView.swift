@@ -814,6 +814,14 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.refreshAfterPayReturnIfNeeded() }
         }
+        .fullScreenCover(isPresented: Binding(
+            get: { store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+            set: { _ in }
+        )) {
+            TokenSetupView()
+                .environmentObject(store)
+                .interactiveDismissDisabled(true)
+        }
         .overlay {
             if store.busy && !(store.selectedTab == 0 && store.selectedStore == nil) {
                 ProgressView().scaleEffect(1.4)
@@ -826,6 +834,48 @@ struct ContentView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(store.errorText ?? "")
+        }
+    }
+}
+
+struct TokenSetupView: View {
+    @EnvironmentObject var store: AppStore
+    @State private var draft = ""
+    @State private var showToken = true
+
+    private var trimmed: String {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        if showToken {
+                            TextField("粘贴你的 Token", text: $draft)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        } else {
+                            SecureField("粘贴你的 Token", text: $draft)
+                        }
+                        Button {
+                            showToken.toggle()
+                        } label: {
+                            Image(systemName: showToken ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
+                    Button("保存并开始使用") { store.token = trimmed }
+                        .disabled(trimmed.isEmpty)
+                } header: {
+                    Text("MCP Token")
+                } footer: {
+                    Text("首次使用先填 Token。Token 在 [open.mcd.cn/mcp](https://open.mcd.cn/mcp) 登录激活获取，代表你的会员身份，不要分享给任何人，只存在手机本地。")
+                }
+            }
+            .navigationTitle("欢迎使用麦当当")
         }
     }
 }
@@ -895,8 +945,9 @@ struct OrderView: View {
             .sheet(isPresented: $showPicker) {
                 StorePickerView(locationManager: locationManager)
             }
-            .task {
-                guard !attempted, store.selectedStore == nil, !store.token.isEmpty else { return }
+            .task(id: store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                guard !attempted, store.selectedStore == nil,
+                      !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 attempted = true
                 locate()
             }
@@ -1878,8 +1929,8 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
                     }
-                    Button("保存") { store.token = draft }
-                    Text(store.token.isEmpty ? "还没保存 Token" : "已保存，存在手机本地")
+                    Button("保存") { store.token = draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    Text(store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "还没保存 Token" : "已保存，存在手机本地")
                         .font(.caption).foregroundStyle(.secondary)
                 } header: {
                     Text("MCP Token")
