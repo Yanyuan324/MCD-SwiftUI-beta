@@ -699,7 +699,7 @@ final class AppStore: ObservableObject {
                 errorText = "取消失败：\(msg.isEmpty ? "接口没返回原因" : msg)"
                 return false
             }
-            loadMine()
+            loadOrders()
             return true
         } catch {
             errorText = "取消失败：\(error.localizedDescription)"
@@ -737,7 +737,7 @@ final class AppStore: ObservableObject {
         guard awaitingPayReturn else { return }
         awaitingPayReturn = false
         payReturnRefreshToken += 1
-        loadMine()
+        loadOrders()
     }
 
     func fetchOrderPage(_ page: Int) async throws -> [JSONValue] {
@@ -746,11 +746,14 @@ final class AppStore: ObservableObject {
         return findArrays(o).max(by: { $0.count < $1.count }) ?? []
     }
 
-    func loadMine() {
+    func loadPoints() {
         run {
-            let c = try await self.client.callTool(token: self.token, name: "query-my-coupons", arguments: [:])
-            self.coupons = findArrays(c).max(by: { $0.count < $1.count }) ?? []
             self.account = try await self.client.callTool(token: self.token, name: "query-my-account", arguments: [:])
+        }
+    }
+
+    func loadOrders() {
+        run {
             self.orderPage = 1
             self.orders = try await self.fetchOrderPage(1)
             self.ordersHasMore = self.orders.count >= 10
@@ -2442,13 +2445,13 @@ struct MineView: View {
                 Text("头像和昵称只在本地生效，不会同步到麦当劳账号")
             }
             .toolbar {
-                Button("刷新") { store.loadMine() }
+                Button("刷新") { store.loadPoints() }
             }
         }
         .onAppear {
             // 点底栏「我的」进入页面时自动刷新一次账号/积分
             if !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.busy {
-                store.loadMine()
+                store.loadPoints()
             }
         }
     }
