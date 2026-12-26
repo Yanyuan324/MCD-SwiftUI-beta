@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreLocation
 import UIKit
+import PhotosUI
 
 struct PressScaleButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -1607,18 +1608,13 @@ struct CoinStackIcon: View {
 
 struct MineView: View {
     @EnvironmentObject var store: AppStore
-
-    // query-my-account 大概率只返回积分字段，没有昵称/头像；有就显示，没有用占位
-    private var nickname: String {
-        guard let acc = store.account else { return "麦当当用户" }
-        let v = findField(acc, keys: ["nickName", "nickname", "userName", "memberName", "name"])
-        return v.isEmpty ? "麦当当用户" : v
-    }
-    private var avatarURL: URL? {
-        guard let acc = store.account else { return nil }
-        let v = findField(acc, keys: ["avatarUrl", "avatar", "headImgUrl", "headImg", "headImage", "portrait", "photoUrl", "iconUrl"])
-        return v.hasPrefix("http") ? URL(string: v) : nil
-    }
+    @AppStorage("customNickname") private var nickname = "麦当当用户"
+    @AppStorage("customAvatar") private var avatarData = Data()
+    @State private var photoItem: PhotosPickerItem?
+    @State private var showPhotoPicker = false
+    @State private var showEditNickname = false
+    @State private var draftNickname = ""
+    @State private var showLottery = false
     private var pointsText: String {
         guard let acc = store.account else { return "--" }
         let d = acc.dict["data"] ?? acc
@@ -1631,27 +1627,31 @@ struct MineView: View {
             List {
                 Section {
                     HStack(spacing: 14) {
-                        if let url = avatarURL {
-                            AsyncImage(url: url) { img in
-                                img.resizable().scaledToFill()
-                            } placeholder: {
+                        Button { showPhotoPicker = true } label: {
+                            if let img = UIImage(data: avatarData) {
+                                Image(uiImage: img)
+                                    .resizable().scaledToFill()
+                                    .frame(width: 64, height: 64)
+                                    .clipShape(Circle())
+                            } else {
                                 Image(systemName: "person.crop.circle.fill")
-                                    .resizable().foregroundStyle(.gray)
+                                    .resizable()
+                                    .frame(width: 64, height: 64)
+                                    .foregroundStyle(.gray)
                             }
-                            .frame(width: 64, height: 64)
-                            .clipShape(Circle())
-                        } else {
-                            Image(systemName: "person.crop.circle.fill")
-                                .resizable()
-                                .frame(width: 64, height: 64)
-                                .foregroundStyle(.gray)
                         }
+                        .buttonStyle(.plain)
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(nickname)
-                                .font(.title2.bold())
-                            NavigationLink {
-                                LotteryView()
+                            Button {
+                                draftNickname = nickname
+                                showEditNickname = true
                             } label: {
+                                Text(nickname.isEmpty ? "麦当当用户" : nickname)
+                                    .font(.title2.bold())
+                                    .foregroundStyle(.primary)
+                            }
+                            .buttonStyle(.plain)
+                            Button { showLottery = true } label: {
                                 HStack(spacing: 5) {
                                     CoinStackIcon()
                                     Text(pointsText)
@@ -1662,6 +1662,7 @@ struct MineView: View {
                                 }
                                 .foregroundStyle(.primary)
                             }
+                            .buttonStyle(.plain)
                         }
                         Spacer()
                     }
@@ -1689,6 +1690,27 @@ struct MineView: View {
             .navigationTitle("我的")
             .navigationDestination(isPresented: $store.showSettings) {
                 SettingsView()
+            }
+            .navigationDestination(isPresented: $showLottery) {
+                LotteryView()
+            }
+            .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
+            .onChange(of: photoItem) { _, item in
+                Task {
+                    if let data = try? await item?.loadTransferable(type: Data.self),
+                       let img = UIImage(data: data),
+                       let jpg = img.jpegData(compressionQuality: 0.8) {
+                        avatarData = jpg
+                    }
+                }
+            }
+            .alert("修改昵称", isPresented: $showEditNickname) {
+                TextField("昵称", text: $draftNickname)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    let v = draftNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                    nickname = v.isEmpty ? "麦当当用户" : v
+                }
             }
             .toolbar {
                 Button("刷新") { store.loadMine() }
