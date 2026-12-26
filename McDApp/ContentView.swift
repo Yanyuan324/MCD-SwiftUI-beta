@@ -963,6 +963,8 @@ final class AppStore: ObservableObject {
     }
 
     func menuImage(forCoupon name: String, desc: String = "") -> String {
+        if name.contains("香芋派") || desc.contains("香芋派") { return "asset:TaroPie" }
+        if name.contains("菠萝派") || desc.contains("菠萝派") { return "asset:PineapplePie" }
         var candidates: [(String, String)] = meals.filter { !$0.image.isEmpty }
             .map { ($0.name, normalizeImageURL($0.image)) }
         let nameCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
@@ -2409,6 +2411,9 @@ struct MealDetailView: View {
     }
     func choices(_ round: JSONValue) -> [JSONValue] { Self.choices(round) }
     func choiceImage(_ choice: JSONValue) -> String {
+        let choiceName = choice.str(["name", "productName", "mealName", "title"])
+        if choiceName.contains("香芋派") { return "asset:TaroPie" }
+        if choiceName.contains("菠萝派") { return "asset:PineapplePie" }
         let direct = normalizeImageURL(choice.str([
             "image", "imageUrl", "imageURL", "productImage", "productImageUrl",
             "mealImage", "mealImageUrl", "mainImage", "mainImageUrl",
@@ -2575,6 +2580,9 @@ struct MealDetailView: View {
     }
     @MainActor
     func loadHeroImage(_ raw: String) async -> UIImage? {
+        if raw.hasPrefix("asset:") {
+            return UIImage(named: String(raw.dropFirst(6)))
+        }
         let normalized = normalizeImageURL(raw)
         guard normalized.hasPrefix("http"), let url = URL(string: normalized) else { return nil }
         if let cached = heroImageCache[normalized] { return cached }
@@ -3171,6 +3179,11 @@ struct MineView: View {
                         Label("地址管理", systemImage: "mappin.and.ellipse")
                     }
                     NavigationLink {
+                        CheckUpdateView()
+                    } label: {
+                        Label("检查更新", systemImage: "arrow.down.circle")
+                    }
+                    NavigationLink {
                         SettingsView()
                     } label: {
                         Label("设置", systemImage: "gearshape")
@@ -3338,7 +3351,7 @@ struct SettingsView: View {
                 let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                 let latest = obj?["version"] as? String ?? ""
                 let ipa = obj?["ipa"] as? String ?? ""
-                if latest.isEmpty || latest == currentVersion {
+                if latest.isEmpty || !CheckUpdateView.isNewer(latest, than: currentVersion) {
                     updateText = "已是最新版（\(currentVersion)）"
                     return
                 }
@@ -3437,10 +3450,12 @@ struct SettingsView: View {
                     }
                 }
                 Section("版本") {
-                    Toggle("打开 App 自动检查更新", isOn: $autoCheckUpdate)
                     Text("当前版本 \(currentVersion)")
-                    Button(checking ? "检查中…" : "检查更新") { checkUpdate() }
-                        .disabled(checking)
+                    NavigationLink {
+                        CheckUpdateView()
+                    } label: {
+                        Label("检查更新", systemImage: "arrow.down.circle")
+                    }
                     if let updateText {
                         Text(updateText).font(.caption).foregroundStyle(.secondary)
                     }
