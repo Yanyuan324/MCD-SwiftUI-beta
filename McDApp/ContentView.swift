@@ -1392,6 +1392,7 @@ struct MenuView: View {
                                     }
                                     .padding(.horizontal)
                                     .padding(.vertical, 8)
+                                    .frame(minHeight: 72)
                                     Divider().padding(.leading, 80)
                                 }
                                 if store.cartItems.isEmpty {
@@ -1400,7 +1401,8 @@ struct MenuView: View {
                                 }
                             }
                         }
-                        .frame(maxHeight: 340)
+                        .frame(height: CGFloat(min(max(store.cartItems.count, 1), 3)) * 73)
+                        .scrollDisabled(store.cartItems.count <= 3)
                     }
                     .background(Color.white)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
