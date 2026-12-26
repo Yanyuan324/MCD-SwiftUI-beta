@@ -1,7 +1,7 @@
 import SwiftUI
 import CoreLocation
 
-struct DeliveryAddress: Identifiable {
+struct DeliveryAddress: Identifiable, Codable {
     let id: String
     let fullAddress: String
     let contactName: String
@@ -35,11 +35,17 @@ struct DeliveryAddressView: View {
         guard let loc = store.currentLocation else { return nil }
         return loc.distance(from: target)
     }
+    var candidateAddresses: [DeliveryAddress] {
+        if let ids = store.matchedDeliveryAddressIDs, !ids.isEmpty {
+            return store.addresses.filter { ids.contains($0.id) }
+        }
+        return store.addresses
+    }
     var nearAddresses: [DeliveryAddress] {
-        store.addresses.filter { (distanceMeters($0) ?? 0) <= 5000 }
+        candidateAddresses.filter { (distanceMeters($0) ?? 0) <= 5000 }
     }
     var farAddresses: [DeliveryAddress] {
-        store.addresses.filter { (distanceMeters($0) ?? 0) > 5000 }
+        candidateAddresses.filter { (distanceMeters($0) ?? 0) > 5000 }
     }
     @ViewBuilder
     func addressRow(_ addr: DeliveryAddress) -> some View {
