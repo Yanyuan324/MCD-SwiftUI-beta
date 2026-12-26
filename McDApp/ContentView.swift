@@ -3691,9 +3691,6 @@ struct MineView: View {
                                 .foregroundStyle(.primary)
                             }
                             .buttonStyle(.plain)
-                            Text("头像和昵称只在本地生效")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
                         Spacer()
                     }
