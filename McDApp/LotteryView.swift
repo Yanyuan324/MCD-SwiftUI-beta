@@ -272,44 +272,52 @@ struct LotteryView: View {
                     }
                 }
                 .padding(.vertical, 4)
-                HStack(spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
                     Button {
                         draw()
                     } label: {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .frame(width: 18, height: 18)
-                                .opacity(drawing && !drawingTen ? 1 : 0)
+                        ZStack {
                             Text(drawing && !drawingTen ? "抽奖中…" : "抽一次")
                                 .bold()
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                            ProgressView()
+                                .frame(width: 18, height: 18)
+                                .opacity(drawing && !drawingTen ? 1 : 0)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Design.brandYellow)
                     .foregroundStyle(.black)
                     .controlSize(.large)
+                    .frame(maxWidth: .infinity)
                     Button {
                         drawTen()
                     } label: {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .frame(width: 18, height: 18)
-                                .opacity(drawing && drawingTen ? 1 : 0)
+                        ZStack {
                             Text(drawing && drawingTen ? "十连抽 \(drawProgress)/10" : "十连抽")
                                 .bold()
                                 .monospacedDigit()
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                            ProgressView()
+                                .frame(width: 18, height: 18)
+                                .opacity(drawing && drawingTen ? 1 : 0)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .foregroundStyle(.white)
                     .controlSize(.large)
+                    .frame(maxWidth: .infinity)
                 }
                 .disabled(drawing || loading || eligible == false)
             }
