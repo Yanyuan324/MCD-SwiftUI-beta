@@ -133,6 +133,130 @@ func parseOrder(_ item: JSONValue) -> OrderInfo {
     )
 }
 
+struct MallOrderInfo {
+    let raw: JSONValue
+    let orderId: String
+    let status: String
+    let createTime: String
+    let points: Double?
+    let amount: Double?
+    let products: [OrderProduct]
+    var totalCount: Int { products.reduce(0) { $0 + $1.quantity } }
+}
+
+func mallMergedDict(_ item: JSONValue) -> [String: JSONValue] {
+    var d = (item.dict["data"] ?? item).dict
+    if let arr = d["data"]?.list, let first = arr.first { d = first.dict }
+    for key in ["order", "orderInfo", "mallOrder", "detail"] {
+        if let inner = d[key]?.dict {
+            for (k, v) in inner where d[k] == nil { d[k] = v }
+        }
+    }
+    return d
+}
+
+func extractMallOrderItems(_ r: JSONValue) -> [JSONValue] {
+    let data = r.dict["data"] ?? r
+    if case .array(let a) = data, !a.isEmpty { return a }
+    for key in ["list", "records", "orders", "orderList", "items", "rows"] {
+        if let a = data.dict[key]?.list, !a.isEmpty { return a }
+    }
+    let candidates = findArrays(r).filter { arr in
+        arr.contains { item in
+            let d = mallMergedDict(item)
+            return d["orderId"] != nil || d["orderNo"] != nil || d["mallOrderId"] != nil || d["tradeNo"] != nil
+        }
+    }
+    if let best = candidates.max(by: { $0.count < $1.count }) { return best }
+    return findArrays(r).max(by: { $0.count < $1.count }) ?? []
+}
+
+func parseMallProducts(_ d: [String: JSONValue]) -> [OrderProduct] {
+    var list: [JSONValue] = []
+    for key in ["orderItemList", "orderItems", "itemList", "items", "productList",
+                "goodsList", "skuList", "orderProductList", "detailList", "orderDetailList"] {
+        if let a = d[key]?.list, !a.isEmpty { list = a; break }
+    }
+    if list.isEmpty, let single = d["orderItem"] { list = [single] }
+    if list.isEmpty {
+        let name = JSONValue.object(d).str(["spuName", "productName", "goodsName", "skuName", "title"])
+        if !name.isEmpty { list = [.object(d)] }
+    }
+    return list.compactMap { item in
+        let name = item.str(["spuName", "productName", "goodsName", "skuName", "name", "title"])
+        guard !name.isEmpty else { return nil }
+        var lines: [String] = []
+        let spec = item.str(["specName", "skuSpec", "spec", "specification", "attrName"])
+        if !spec.isEmpty && spec != name { lines.append(spec) }
+        if let pts = item.field(["point", "points", "payPoint", "exchangePoint"])?.number, pts > 0 {
+            lines.append("\(pointsText(pts))积分")
+        }
+        return OrderProduct(
+            name: name,
+            code: item.str(["spuId", "skuId", "productCode", "code"]),
+            quantity: Int(item.field(["quantity", "count", "num", "buyCount", "exchangeCount"])?.number ?? 1),
+            price: item.field(["extTradePrice", "payAmount", "realPrice", "price", "amount"])?.number,
+            image: findImageURL(item),
+            comboLines: lines
+        )
+    }
+}
+
+func pointsText(_ v: Double) -> String {
+    v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v)
+}
+
+func parseMallOrder(_ item: JSONValue) -> MallOrderInfo {
+    let d = mallMergedDict(item)
+    let v = JSONValue.object(d)
+    var status = v.str(["statusText", "orderStatusText", "statusName", "orderStatusName",
+                        "orderItemStatusText", "stateText"])
+    if status.isEmpty {
+        let raw = v.str(["orderStatus", "status", "state"])
+        if Double(raw) == nil { status = raw }
+    }
+    return MallOrderInfo(
+        raw: item,
+        orderId: v.str(["orderId", "orderNo", "mallOrderId", "tradeNo", "id"]),
+        status: status,
+        createTime: v.str(["createTime", "orderTime", "createDate", "payTime",
+                           "tradeTime", "gmtCreate", "createdAt", "exchangeTime"]),
+        points: v.field(["totalPoint", "payPoint", "usedPoint", "deductPoint",
+                         "exchangePoint", "totalPoints", "point", "points"])?.number,
+        amount: v.field(["payAmount", "realTotalAmount", "totalAmount", "cashAmount",
+                         "extTradePrice", "amount"])?.number,
+        products: parseMallProducts(d)
+    )
+}
+
+func orderTimeValue(_ s: String) -> Double {
+    let t = s.trimmingCharacters(in: .whitespaces)
+    if let n = Double(t), n > 1_000_000_000 { return n > 10_000_000_000 ? n / 1000 : n }
+    let normalized = t.replacingOccurrences(of: "/", with: "-")
+        .replacingOccurrences(of: ".", with: "-")
+        .replacingOccurrences(of: "T", with: " ")
+    for fmt in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd"] {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = fmt
+        if let date = f.date(from: String(normalized.prefix(fmt.count))) {
+            return date.timeIntervalSince1970
+        }
+    }
+    return 0
+}
+
+enum OrderEntry {
+    case meal(OrderInfo)
+    case mall(MallOrderInfo)
+    var timeValue: Double {
+        switch self {
+        case .meal(let o): return orderTimeValue(o.createTime)
+        case .mall(let o): return orderTimeValue(o.createTime)
+        }
+    }
+}
+
 struct OrderTagView: View {
     let order: OrderInfo
     var body: some View {
@@ -168,6 +292,22 @@ struct OrdersView: View {
     @State private var tab = 0
 
     var orders: [OrderInfo] { store.orders.map(parseOrder) }
+    var mallOrders: [MallOrderInfo] { store.mallOrders.map(parseMallOrder) }
+    var entries: [OrderEntry] {
+        switch tab {
+        case 1: return orders.map(OrderEntry.meal)
+        case 2: return mallOrders.map(OrderEntry.mall)
+        default:
+            return (orders.map(OrderEntry.meal) + mallOrders.map(OrderEntry.mall))
+                .enumerated()
+                .sorted { a, b in
+                    a.element.timeValue != b.element.timeValue
+                        ? a.element.timeValue > b.element.timeValue
+                        : a.offset < b.offset
+                }
+                .map { $0.element }
+        }
+    }
 
     var body: some View {
         ScrollView {
@@ -190,22 +330,28 @@ struct OrdersView: View {
                 }
                 .padding(.horizontal)
 
-                if tab == 2 {
-                    Text("商城订单暂未接入")
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 60)
-                } else if orders.isEmpty {
-                    Text("暂无订单，点右上角刷新")
+                if entries.isEmpty {
+                    Text(tab == 2 ? "暂无商城订单，点右上角刷新" : "暂无订单，点右上角刷新")
                         .foregroundStyle(.secondary)
                         .padding(.top, 60)
                 } else {
-                    ForEach(Array(orders.enumerated()), id: \.offset) { _, order in
-                        NavigationLink {
-                            OrderDetailView(order: order)
-                        } label: {
-                            orderCard(order)
+                    ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                        switch entry {
+                        case .meal(let order):
+                            NavigationLink {
+                                OrderDetailView(order: order)
+                            } label: {
+                                orderCard(order)
+                            }
+                            .buttonStyle(.plain)
+                        case .mall(let order):
+                            NavigationLink {
+                                MallOrderDetailView(order: order)
+                            } label: {
+                                mallOrderCard(order)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -218,7 +364,7 @@ struct OrdersView: View {
             Button("刷新") { store.loadMine() }
         }
         .sheet(item: $store.payRequest) { req in PaySheetView(url: req.url) }
-        .task { if store.orders.isEmpty { store.loadMine() } }
+        .task { if store.orders.isEmpty && store.mallOrders.isEmpty { store.loadMine() } }
     }
 
     @ViewBuilder
@@ -281,6 +427,69 @@ struct OrdersView: View {
                     .tint(.yellow)
                     .foregroundStyle(.black)
                     .clipShape(Capsule())
+            }
+        }
+        .padding(16)
+        .background(Color.white)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 12)
+    }
+    @ViewBuilder
+    func mallOrderCard(_ order: MallOrderInfo) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                Text("麦麦商城")
+                    .font(.headline).foregroundStyle(.primary)
+                Image(systemName: "chevron.right")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.top, 4)
+                Text("商城")
+                    .font(.caption2).bold()
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.red).foregroundStyle(.white)
+                    .clipShape(Capsule())
+                    .padding(.top, 2)
+                Spacer()
+                if !order.status.isEmpty {
+                    Text(order.status).foregroundStyle(.secondary)
+                }
+            }
+            ForEach(Array(order.products.enumerated()), id: \.offset) { _, p in
+                HStack(alignment: .top, spacing: 12) {
+                    ProductImageView(image: p.image)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(p.name).font(.headline).foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                        if !p.comboLines.isEmpty {
+                            Text(p.comboLines.joined(separator: " · "))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                        }
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 4) {
+                        if let amount = order.amount, amount > 0 {
+                            Text(yuanText(amount)).font(.headline).foregroundStyle(.primary)
+                        } else if let pts = order.points, pts > 0 {
+                            Text("\(pointsText(pts))积分").font(.headline).foregroundStyle(.primary)
+                        }
+                        Text("共\(order.totalCount)件")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if order.products.isEmpty {
+                HStack {
+                    Text(order.createTime).font(.subheadline).foregroundStyle(.secondary)
+                    Spacer()
+                    if let pts = order.points, pts > 0 {
+                        Text("\(pointsText(pts))积分").font(.headline).foregroundStyle(.primary)
+                    } else {
+                        Text(yuanText(order.amount)).font(.headline).foregroundStyle(.primary)
+                    }
+                }
+            } else if !order.createTime.isEmpty {
+                Text(order.createTime).font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(16)
@@ -470,6 +679,130 @@ struct OrderDetailView: View {
             guard !order.orderId.isEmpty, detail == nil else { return }
             loading = true
             detail = try? await store.client.callTool(token: store.token, name: "query-order", arguments: [
+                "orderId": .string(order.orderId)
+            ])
+            loading = false
+        }
+    }
+}
+
+struct MallOrderDetailView: View {
+    @EnvironmentObject var store: AppStore
+    let order: MallOrderInfo
+    @State private var detail: JSONValue?
+    @State private var loading = false
+
+    var parsed: MallOrderInfo {
+        guard let detail else { return order }
+        let p = parseMallOrder(detail)
+        return MallOrderInfo(
+            raw: detail,
+            orderId: p.orderId.isEmpty ? order.orderId : p.orderId,
+            status: p.status.isEmpty ? order.status : p.status,
+            createTime: p.createTime.isEmpty ? order.createTime : p.createTime,
+            points: p.points ?? order.points,
+            amount: p.amount ?? order.amount,
+            products: p.products.isEmpty ? order.products : p.products
+        )
+    }
+
+    var infoRows: [(String, String)] {
+        let d = JSONValue.object(mallMergedDict(detail ?? order.raw))
+        let fields: [(String, String)] = [
+            ("下单时间", parsed.createTime),
+            ("订单号", parsed.orderId),
+            ("支付方式", d.str(["payTypeName", "payMethodName", "paymentName", "payChannelName"])),
+            ("收货地址", d.str(["address", "receiverAddress", "deliveryAddress"])),
+            ("收货人", d.str(["receiverName", "consignee", "contactName"])),
+            ("物流单号", d.str(["expressNo", "trackingNo", "logisticsNo", "waybillNo"]))
+        ]
+        return fields.filter { !$0.1.isEmpty }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("商城订单")
+                        .font(.system(size: 34, weight: .bold))
+                    if !parsed.status.isEmpty {
+                        Label(parsed.status, systemImage: "checkmark.circle")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal)
+
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(Array(parsed.products.enumerated()), id: \.offset) { _, p in
+                        HStack(alignment: .top, spacing: 12) {
+                            ProductImageView(image: p.image, size: 72)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(p.name).font(.headline)
+                                ForEach(p.comboLines, id: \.self) { line in
+                                    Text(line).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                HStack {
+                                    Text("\(p.quantity)件").foregroundStyle(.secondary)
+                                    Spacer()
+                                    if let price = p.price, price > 0 {
+                                        Text(yuanText(price)).font(.headline)
+                                    }
+                                }
+                                .padding(.top, 4)
+                            }
+                        }
+                    }
+                    if parsed.products.isEmpty {
+                        Text("暂无商品明细").foregroundStyle(.secondary)
+                    }
+                    Divider()
+                    if let pts = parsed.points, pts > 0 {
+                        HStack {
+                            Text("消耗积分").font(.headline)
+                            Spacer()
+                            Text("\(pointsText(pts))积分").font(.headline)
+                        }
+                    }
+                    if let amount = parsed.amount, amount > 0 {
+                        HStack {
+                            Text("实付").font(.headline)
+                            Spacer()
+                            Text(yuanText(amount)).font(.title3.bold())
+                        }
+                    }
+                }
+                .padding(16)
+                .background(Color.white)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal, 12)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("订单信息").font(.headline)
+                    ForEach(infoRows, id: \.0) { label, value in
+                        HStack(alignment: .top) {
+                            Text(label).foregroundStyle(.secondary)
+                                .frame(width: 80, alignment: .leading)
+                            Text(value)
+                            Spacer()
+                        }
+                    }
+                    if loading { ProgressView() }
+                    Text("凭证等信息可在麦当劳 App 查看")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(16)
+                .background(Color.white)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal, 12)
+            }
+            .padding(.vertical, 12)
+        }
+        .background(Color.gray.opacity(0.08))
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard !order.orderId.isEmpty, detail == nil else { return }
+            loading = true
+            detail = try? await store.client.callTool(token: store.token, name: "mall-order-detail", arguments: [
                 "orderId": .string(order.orderId)
             ])
             loading = false
