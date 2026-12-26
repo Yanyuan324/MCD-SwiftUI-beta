@@ -5797,17 +5797,16 @@ struct ReservationTagView: View {
                 .fill(Color.gray.opacity(0.45))
                 .frame(width: 1, height: 8)
             Button(action: action) {
-                Text(text)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .background(alignment: .leading) {
-                        Circle()
-                            .fill(Color.yellow.opacity(0.38))
-                            .frame(width: 28, height: 28)
-                            .offset(x: -9)
-                    }
+                ZStack {
+                    Circle()
+                        .fill(Color.yellow.opacity(0.38))
+                        .frame(width: 28, height: 28)
+                    Text(text)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
                 .padding(.horizontal, 16)
                 .frame(minWidth: 76, minHeight: 44)
                 .background(Design.card)
