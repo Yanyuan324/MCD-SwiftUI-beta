@@ -1797,18 +1797,22 @@ struct MenuView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
                     Text(store.selectedStore?.name ?? "未选餐厅")
-                        .font(.headline).lineLimit(1)
-                    if let d = store.selectedStore?.distanceText, !d.isEmpty {
-                        Text(d).font(.caption).foregroundStyle(.orange)
-                    }
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Button("切换") { if let onSwitch { onSwitch() } else { dismiss() } }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                    Spacer(minLength: 0)
                 }
-                Spacer()
-                Button("切换") { if let onSwitch { onSwitch() } else { dismiss() } }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                if let d = store.selectedStore?.distanceText, !d.isEmpty {
+                    Text(d).font(.caption).foregroundStyle(.orange)
+                }
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
