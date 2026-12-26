@@ -93,7 +93,7 @@ final class AppStore: ObservableObject {
     @Published var errorText: String?
     @Published var priceText: String?
     @Published var payURL: URL?
-    @Published var takeWayCode = "take-in-store"
+    @Published var takeWayCode = "eat-in"
     @Published var takeWays: [(String, String)] = [("eat-in", "堂食"), ("take-in-store", "打包带走")]
     @Published var payExpireText: String?
     @Published var coupons: [JSONValue] = []
