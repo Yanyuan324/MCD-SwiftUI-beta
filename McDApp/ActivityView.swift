@@ -17,6 +17,7 @@ struct ActivityView: View {
     @State private var claiming = false
     @State private var resultText: String?
     @State private var errorText: String?
+    @State private var detailItem: ActivityItem?
 
     func parseItems(_ r: JSONValue) -> [ActivityItem] {
         var seen = Set<String>()
@@ -141,12 +142,12 @@ struct ActivityView: View {
                 } else if coupons.isEmpty {
                     Text("暂无可领优惠券").foregroundStyle(.secondary)
                 } else {
-                    ForEach(coupons) { row($0) }
+                    ForEach(coupons) { item in row(item).contentShape(Rectangle()).onTapGesture { detailItem = item } }
                 }
             }
             if !campaigns.isEmpty {
                 Section("活动") {
-                    ForEach(campaigns) { row($0) }
+                    ForEach(campaigns) { item in row(item).contentShape(Rectangle()).onTapGesture { detailItem = item } }
                 }
             }
         }
@@ -156,6 +157,31 @@ struct ActivityView: View {
             Button("刷新") { load() }
         }
         .onAppear { load() }
+        .sheet(item: $detailItem) { item in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !item.image.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProductImageView(image: item.image, size: 300)
+                            Spacer()
+                        }
+                    }
+                    Text(item.name).font(.title3.bold())
+                    if !item.desc.isEmpty {
+                        Text(item.desc).foregroundStyle(.secondary)
+                    }
+                    if !item.timeText.isEmpty {
+                        Text(item.timeText).foregroundStyle(.secondary)
+                    }
+                    if !item.statusText.isEmpty && item.statusText != "请求成功" {
+                        Text(item.statusText).foregroundStyle(.orange)
+                    }
+                }
+                .padding()
+            }
+            .presentationDetents([.medium, .large])
+        }
         .alert("领券结果", isPresented: Binding(
             get: { resultText != nil },
             set: { if !$0 { resultText = nil } }
