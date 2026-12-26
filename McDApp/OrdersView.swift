@@ -580,6 +580,9 @@ struct OrderDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .frame(maxWidth: order.isDelivery ? .infinity : 210,
+                           minHeight: order.isDelivery ? nil : 150,
+                           alignment: .topLeading)
                     .padding(.horizontal)
                 }
 
@@ -661,6 +664,13 @@ struct OrderDetailView: View {
                         .scaledToFit()
                         .frame(width: 310)
                         .offset(x: 50, y: -28)
+                        .allowsHitTesting(false)
+                } else if !order.isDelivery {
+                    Image("TrayMascot")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 290)
+                        .offset(x: 60, y: -20)
                         .allowsHitTesting(false)
                 }
             }
