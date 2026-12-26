@@ -29,6 +29,21 @@ struct DrawRecord: Identifiable, Codable {
     }
 }
 
+struct GroupedDrawRecord: Identifiable {
+    let id: String
+    let win: Bool
+    let text: String
+    let image: String
+    let count: Int
+    let latestTime: Double
+    let score: Double
+    var timeText: String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: latestTime))
+    }
+}
+
 struct LotteryView: View {
     @EnvironmentObject var store: AppStore
     @State private var info: JSONValue?
@@ -78,6 +93,89 @@ struct LotteryView: View {
     }
     private var ineligibleReason: String { decision?.str(["reason"]) ?? "" }
     private var pool: [LotteryPrize] { parsePrizes(data.dict["prizes"]?.list ?? []) }
+
+    private var groupedWinRecords: [GroupedDrawRecord] {
+        groupedRecords.filter { $0.win }
+    }
+
+    private var groupedMissRecords: [GroupedDrawRecord] {
+        groupedRecords.filter { !$0.win }
+    }
+
+    private var groupedRecords: [GroupedDrawRecord] {
+        var groups: [String: [DrawRecord]] = [:]
+        for record in drawRecords {
+            let text = normalizedRecordText(record)
+            let key = "\(record.win ? "win" : "miss")|\(text)"
+            groups[key, default: []].append(record)
+        }
+        return groups.values.map { records in
+            let latest = records.max { $0.time < $1.time } ?? records[0]
+            let text = normalizedRecordText(latest)
+            let image = records.sorted { $0.time > $1.time }.first { !$0.image.isEmpty }?.image ?? ""
+            return GroupedDrawRecord(
+                id: "\(latest.win ? "win" : "miss")|\(text)",
+                win: latest.win,
+                text: text,
+                image: image,
+                count: records.count,
+                latestTime: latest.time,
+                score: latest.win ? prizeScore(text) : -1
+            )
+        }.sorted {
+            if $0.win != $1.win { return $0.win && !$1.win }
+            if $0.score != $1.score { return $0.score > $1.score }
+            if $0.count != $1.count { return $0.count > $1.count }
+            return $0.latestTime > $1.latestTime
+        }
+    }
+
+    func normalizedRecordText(_ record: DrawRecord) -> String {
+        let text = record.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !record.win && (text.isEmpty || text == "请求成功" || text.lowercased() == "success" || text.lowercased() == "ok") {
+            return "没抽中"
+        }
+        return text.isEmpty ? "没抽中" : text
+    }
+
+    func prizeScore(_ text: String) -> Double {
+        var score = 0.0
+        if let index = pool.firstIndex(where: { text.contains($0.name) || $0.name.contains(text) }) {
+            score += Double(pool.count - index)
+        }
+        let numbers = text.matches(of: /[0-9]+(?:\.[0-9]+)?/).compactMap { Double($0.output) }
+        if text.contains("免费") {
+            score += 100
+        }
+        if text.contains("买一送一") || text.contains("买1送1") {
+            score += 60
+        }
+        if text.contains("第二份半价") || text.contains("第2份半价") {
+            score += 35
+        }
+        if text.contains("立减") || text.contains("代金") || text.contains("红包") || text.contains("抵扣") || text.contains("优惠券") {
+            score += (numbers.first ?? 0) * 4
+        } else if text.contains("元") {
+            score += max(0, 40 - (numbers.first ?? 40))
+        }
+        if text.contains("积分") {
+            score += (numbers.first ?? 0) / 10
+        }
+        if text.contains("折"), let discount = numbers.first, discount > 0, discount < 10 {
+            score += (10 - discount) * 12
+        }
+        let keywords: [(String, Double)] = [
+            ("套餐", 45), ("安格斯", 40), ("巨无霸", 35), ("汉堡", 30),
+            ("鸡腿堡", 28), ("麦乐鸡", 25), ("鸡翅", 22), ("薯条", 16),
+            ("咖啡", 15), ("美式", 15), ("拿铁", 16), ("可乐", 10),
+            ("饮料", 10), ("派", 10), ("冰淇淋", 9), ("甜筒", 8)
+        ]
+        for (keyword, value) in keywords where text.contains(keyword) {
+            score += value
+            break
+        }
+        return score
+    }
 
     func parsePrizes(_ list: [JSONValue]) -> [LotteryPrize] {
         list.enumerated().map { i, p in
@@ -297,21 +395,14 @@ struct LotteryView: View {
                     if drawRecords.isEmpty {
                         Text("还没有抽奖记录").foregroundStyle(.secondary)
                     } else {
-                        ForEach(drawRecords) { r in
-                            HStack(spacing: 12) {
-                                if r.win {
-                                    ProductImageView(image: r.image, size: 44)
-                                } else {
-                                    Image(systemName: "ticket")
-                                        .frame(width: 44, height: 44)
-                                        .foregroundStyle(.secondary)
-                                }
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(r.win ? "抽中：\(r.text)" : (r.text == "请求成功" ? "没抽中" : r.text))
-                                        .foregroundStyle(r.win ? .red : .secondary)
-                                        .fontWeight(r.win ? .bold : .regular)
-                                    Text(r.timeText).font(.footnote).foregroundStyle(.secondary)
-                                }
+                        if !groupedWinRecords.isEmpty {
+                            Section("抽中奖品") {
+                                ForEach(groupedWinRecords) { r in groupedRecordRow(r) }
+                            }
+                        }
+                        if !groupedMissRecords.isEmpty {
+                            Section("没抽中") {
+                                ForEach(groupedMissRecords) { r in groupedRecordRow(r) }
                             }
                         }
                     }
@@ -370,6 +461,34 @@ struct LotteryView: View {
             Button("好") { errorText = nil }
         } message: {
             Text(errorText ?? "")
+        }
+    }
+
+    @ViewBuilder
+    func groupedRecordRow(_ r: GroupedDrawRecord) -> some View {
+        HStack(spacing: 12) {
+            if r.win {
+                ProductImageView(image: r.image, size: 44)
+            } else {
+                Image(systemName: "ticket")
+                    .frame(width: 44, height: 44)
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(r.win ? "抽中：\(r.text)" : r.text)
+                        .foregroundStyle(r.win ? .red : .secondary)
+                        .fontWeight(r.win ? .bold : .regular)
+                    if r.count > 1 {
+                        Text("x \(r.count)")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(r.win ? .red : .secondary)
+                    }
+                }
+                Text(r.count > 1 ? "最近 \(r.timeText)" : r.timeText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
