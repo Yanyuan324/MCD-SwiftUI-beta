@@ -438,15 +438,29 @@ final class AppStore: ObservableObject {
             for arr in findArrays(r) {
                 for item in arr {
                     let id = item.str(["addressId", "id"])
-                    let full = item.str(["fullAddress", "address", "detailAddress"])
+                    let fullField = item.str(["fullAddress"])
+                    let addressField = item.str(["address"])
+                    let detailField = item.str(["detailAddress", "addressDetail", "detailedAddress"])
+                    let full = [fullField, addressField, detailField].first(where: { !$0.isEmpty }) ?? ""
                     if id.isEmpty || full.isEmpty { continue }
                     if found.contains(where: { $0.id == id }) { continue }
+                    var rawDetail: String? = nil
+                    if !addressField.isEmpty && !detailField.isEmpty && addressField != detailField {
+                        if addressField.contains(detailField) {
+                            rawDetail = (addressField == fullField) ? detailField : addressField
+                        } else {
+                            rawDetail = addressField + detailField
+                        }
+                    } else if !detailField.isEmpty && detailField != full {
+                        rawDetail = detailField
+                    }
                     found.append(DeliveryAddress(
                         id: id, fullAddress: full,
                         contactName: item.str(["contactName", "name", "receiverName"]),
                         phone: item.str(["phone", "mobile", "contactPhone"]),
                         latitude: item.field(["latitude", "lat", "addressLatitude", "poiLatitude", "y"])?.number,
-                        longitude: item.field(["longitude", "lng", "lon", "addressLongitude", "poiLongitude", "x"])?.number))
+                        longitude: item.field(["longitude", "lng", "lon", "addressLongitude", "poiLongitude", "x"])?.number,
+                        detailAddress: rawDetail))
                 }
             }
             allAddresses = found
@@ -2143,7 +2157,7 @@ struct MenuView: View {
                 Button { store.matchedDeliveryAddressIDs = nil; showAddress = true } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "mappin.and.ellipse").foregroundStyle(.orange)
-                        Text(store.selectedAddress?.fullAddress ?? "选配送地址")
+                        Text(store.selectedAddress?.detailOnly ?? "选配送地址")
                             .font(.subheadline).foregroundStyle(.primary).lineLimit(1)
                         Spacer()
                         Text("改地址").font(.caption).foregroundStyle(.orange)
