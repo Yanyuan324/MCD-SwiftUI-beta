@@ -147,13 +147,16 @@ struct LotteryView: View {
         if let w = d.dict["win"], case .bool(let b) = w { win = b }
         let prizeName = findField(d, keys: ["prizeName", "name", "title"])
         let prizeImage = findImageURL(d)
+        let genericMsg = msg.isEmpty || msg == "请求成功" || msg.lowercased() == "success" || msg.lowercased() == "ok"
         let result: TenDrawResult
         if win == false {
-            result = TenDrawResult(id: 0, win: false, text: msg.isEmpty ? "没抽中" : msg)
+            result = TenDrawResult(id: 0, win: false, text: genericMsg ? "没抽中" : msg)
         } else if !prizeName.isEmpty {
             result = TenDrawResult(id: 0, win: true, text: prizeName, image: prizeImage)
+        } else if win == true {
+            result = TenDrawResult(id: 0, win: true, text: genericMsg ? "抽奖完成，去我的奖品里看看" : msg, image: prizeImage)
         } else {
-            result = TenDrawResult(id: 0, win: win == true, text: msg.isEmpty ? "抽奖完成，去我的奖品里看看" : msg, image: prizeImage)
+            result = TenDrawResult(id: 0, win: false, text: genericMsg ? "没抽中" : msg)
         }
         saveRecord(win: result.win, text: result.text, image: result.image)
         return result
@@ -295,7 +298,7 @@ struct LotteryView: View {
                                     .foregroundStyle(.secondary)
                             }
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(r.win ? "抽中：\(r.text)" : r.text)
+                                Text(r.win ? "抽中：\(r.text)" : (r.text == "请求成功" ? "没抽中" : r.text))
                                     .foregroundStyle(r.win ? .red : .secondary)
                                     .fontWeight(r.win ? .bold : .regular)
                                 Text(r.timeText).font(.footnote).foregroundStyle(.secondary)
