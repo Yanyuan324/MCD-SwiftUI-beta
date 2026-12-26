@@ -9,13 +9,22 @@ struct LotteryPrize: Identifiable {
     let statusText: String
 }
 
+struct TenDrawResult: Identifiable {
+    let id: Int
+    let win: Bool
+    let text: String
+}
+
 struct LotteryView: View {
     @EnvironmentObject var store: AppStore
     @State private var info: JSONValue?
     @State private var myPrizes: [LotteryPrize] = []
     @State private var loading = false
     @State private var drawing = false
-    @State private var showConfirm = false
+    @State private var drawProgress = 0
+    @State private var drawingTen = false
+    @State private var tenResults: [TenDrawResult] = []
+    @State private var showTenResults = false
     @State private var resultText: String?
     @State private var errorText: String?
 
@@ -84,29 +93,73 @@ struct LotteryView: View {
         }
     }
 
+    func drawOnce() async throws -> TenDrawResult {
+        let r = try await store.client.callTool(token: store.token, name: "draw-lottery", arguments: [:])
+        let d = r.dict["data"] ?? r
+        let msg = d.str(["message", "msg"]).isEmpty ? r.str(["message", "msg"]) : d.str(["message", "msg"])
+        if case .bool(false) = r.dict["success"] ?? .null {
+            throw MCPError.message(msg.isEmpty ? "抽奖失败" : msg)
+        }
+        var win: Bool? = nil
+        if let w = d.dict["win"], case .bool(let b) = w { win = b }
+        let prizeName = findField(d, keys: ["prizeName", "name", "title"])
+        if win == false {
+            return TenDrawResult(id: 0, win: false, text: msg.isEmpty ? "没抽中" : msg)
+        } else if !prizeName.isEmpty {
+            return TenDrawResult(id: 0, win: true, text: prizeName)
+        } else {
+            return TenDrawResult(id: 0, win: win == true, text: msg.isEmpty ? "抽奖完成，去我的奖品里看看" : msg)
+        }
+    }
+
     func draw() {
         guard !drawing else { return }
         drawing = true
+        drawProgress = 0
         Task {
             defer { drawing = false }
             do {
-                let r = try await store.client.callTool(token: store.token, name: "draw-lottery", arguments: [:])
-                let d = r.dict["data"] ?? r
-                var win: Bool? = nil
-                if let w = d.dict["win"], case .bool(let b) = w { win = b }
-                let prizeName = findField(d, keys: ["prizeName", "name", "title"])
-                let msg = d.str(["message", "msg"]) .isEmpty ? r.str(["message", "msg"]) : d.str(["message", "msg"])
-                if win == false {
-                    resultText = msg.isEmpty ? "没抽中，再接再厉" : msg
-                } else if !prizeName.isEmpty {
-                    resultText = "抽中了：\(prizeName)"
-                } else {
-                    resultText = msg.isEmpty ? "抽奖完成，去我的奖品里看看" : msg
-                }
+                let r = try await drawOnce()
+                resultText = r.win ? "抽中了：\(r.text)" : r.text
                 load()
                 store.loadMine()
             } catch {
                 errorText = error.localizedDescription
+            }
+        }
+    }
+
+    func drawTen() {
+        guard !drawing else { return }
+        drawing = true
+        drawingTen = true
+        drawProgress = 0
+        tenResults = []
+        Task {
+            defer { drawing = false; drawingTen = false }
+            var stopReason = ""
+            for i in 1...10 {
+                do {
+                    let r = try await drawOnce()
+                    tenResults.append(TenDrawResult(id: i, win: r.win, text: r.text))
+                    drawProgress = i
+                } catch {
+                    stopReason = error.localizedDescription
+                    break
+                }
+                if i < 10 {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+            }
+            load()
+            store.loadMine()
+            if tenResults.isEmpty {
+                errorText = stopReason.isEmpty ? "十连抽失败" : stopReason
+            } else {
+                if !stopReason.isEmpty {
+                    tenResults.append(TenDrawResult(id: 99, win: false, text: "第 \(tenResults.count + 1) 次停下：\(stopReason)"))
+                }
+                showTenResults = true
             }
         }
     }
@@ -139,19 +192,34 @@ struct LotteryView: View {
                     }
                 }
                 .padding(.vertical, 4)
-                Button {
-                    if !drawing { showConfirm = true }
-                } label: {
-                    HStack {
-                        Spacer()
-                        if drawing { ProgressView() }
-                        Text(drawing ? "抽奖中…" : "抽一次").bold()
-                        Spacer()
+                HStack(spacing: 12) {
+                    Button {
+                        draw()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if drawing && !drawingTen { ProgressView() }
+                            Text(drawing && !drawingTen ? "抽奖中…" : "抽一次").bold()
+                            Spacer()
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 1, green: 0.78, blue: 0))
+                    .foregroundStyle(.black)
+                    Button {
+                        drawTen()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if drawing && drawingTen { ProgressView() }
+                            Text(drawing && drawingTen ? "十连抽 \(drawProgress)/10" : "十连抽").bold()
+                            Spacer()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .foregroundStyle(.white)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 1, green: 0.78, blue: 0))
-                .foregroundStyle(.black)
                 .disabled(drawing || loading || eligible == false)
             }
             if !pool.isEmpty {
@@ -172,13 +240,33 @@ struct LotteryView: View {
             Button("刷新") { load() }.disabled(loading || drawing)
         }
         .onAppear { if info == nil { load() } }
-        .confirmationDialog("确认抽奖", isPresented: $showConfirm, titleVisibility: .visible) {
-            Button("确认抽一次") { draw() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(nextConsumptionText.isEmpty
-                 ? (drawPointText.isEmpty ? "抽奖会消耗积分或次数，确认抽一次？" : "本次将消耗 \(drawPointText) 积分，确认抽一次？")
-                 : "\(nextConsumptionText)，确认抽一次？")
+        .sheet(isPresented: $showTenResults) {
+            NavigationStack {
+                List {
+                    Section("共抽 \(tenResults.filter { $0.id != 99 }.count) 次，中奖 \(tenResults.filter { $0.win }.count) 次") {
+                        ForEach(tenResults) { r in
+                            HStack(spacing: 10) {
+                                if r.id == 99 {
+                                    Image(systemName: "exclamationmark.circle").foregroundStyle(.red)
+                                    Text(r.text).foregroundStyle(.red)
+                                } else {
+                                    Text("第\(r.id)次").foregroundStyle(.secondary)
+                                    if r.win {
+                                        Image(systemName: "gift.fill").foregroundStyle(.red)
+                                        Text(r.text).bold().foregroundStyle(.red)
+                                    } else {
+                                        Text(r.text).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("十连抽结果")
+                .toolbar {
+                    Button("好") { showTenResults = false }
+                }
+            }
         }
         .alert("抽奖结果", isPresented: Binding(get: { resultText != nil }, set: { if !$0 { resultText = nil } })) {
             Button("好") { resultText = nil }
