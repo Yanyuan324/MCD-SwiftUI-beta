@@ -752,6 +752,11 @@ final class AppStore: ObservableObject {
         guard !didAutoClaim else { return }
         let enabled = UserDefaults.standard.object(forKey: "autoClaimCoupons") as? Bool ?? true
         guard enabled, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        let today = f.string(from: Date())
+        guard UserDefaults.standard.string(forKey: "lastAutoClaimDate") != today else { return }
+        UserDefaults.standard.set(today, forKey: "lastAutoClaimDate")
         didAutoClaim = true
         Task {
             guard let r = try? await client.callTool(token: token, name: "auto-bind-coupons", arguments: [:]) else { return }
@@ -892,14 +897,24 @@ struct ContentView: View {
         }
         .onAppear { store.autoClaimCouponsIfEnabled() }
         .onChange(of: store.token) { _, _ in store.autoClaimCouponsIfEnabled() }
-        .alert("领券提示", isPresented: Binding(
-            get: { store.autoClaimText != nil },
-            set: { if !$0 { store.autoClaimText = nil } }
-        )) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(store.autoClaimText ?? "")
+        .overlay(alignment: .bottomTrailing) {
+            if let text = store.autoClaimText {
+                Text(text)
+                    .font(.caption.bold())
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Color.black.opacity(0.82), in: Capsule())
+                    .foregroundStyle(.white)
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 76)
+                    .allowsHitTesting(false)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .task {
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        withAnimation { store.autoClaimText = nil }
+                    }
+            }
         }
+        .animation(.easeInOut(duration: 0.25), value: store.autoClaimText)
         .fullScreenCover(isPresented: Binding(
             get: { store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
             set: { _ in }
