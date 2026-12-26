@@ -8,6 +8,53 @@ struct DeliveryAddress: Identifiable, Codable {
     let phone: String
     var latitude: Double? = nil
     var longitude: Double? = nil
+    var detailAddress: String? = nil
+
+    // 菜单地址栏只显示详细地址：优先接口给的详细地址字段，
+    // 没有就从完整地址里剥掉省/市/区/街道等前缀。
+    var detailOnly: String {
+        let candidate = (detailAddress?.isEmpty == false) ? detailAddress! : fullAddress
+        let stripped = Self.stripRegionPrefix(candidate)
+        return stripped.isEmpty ? candidate : stripped
+    }
+
+    private static func stripRegionPrefix(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 有空格/逗号分隔时，先丢掉以省/市/区/县/街道/镇/乡结尾的段
+        let separators = CharacterSet(charactersIn: " ,，、")
+        if s.rangeOfCharacter(from: separators) != nil {
+            let parts = s.components(separatedBy: separators).filter { !$0.isEmpty }
+            let kept = parts.drop(while: { part in
+                ["省", "自治区", "市", "区", "县", "街道", "镇", "乡"].contains(where: { part.hasSuffix($0) })
+                    && !part.contains("小区")
+            })
+            if !kept.isEmpty && kept.count < parts.count {
+                s = kept.joined()
+            }
+        }
+        // 无分隔时逐段剥前缀：段里出现数字/路/号/小区等说明已到详细地址，停
+        let markers = ["自治区", "省", "市", "区", "县", "街道", "镇", "乡"]
+        let detailHints = ["小区", "路", "大道", "巷", "号", "栋", "幢", "单元", "大厦", "广场", "花园", "苑", "村", "组"]
+        while true {
+            var best: (marker: String, end: String.Index)? = nil
+            for marker in markers {
+                if let range = s.range(of: marker) {
+                    if best == nil || range.upperBound < best!.end {
+                        best = (marker, range.upperBound)
+                    }
+                }
+            }
+            guard let hit = best else { break }
+            let prefix = String(s[..<hit.end])
+            if prefix.count < 2 || prefix.count > 12 { break }
+            if prefix.contains(where: { $0.isNumber }) { break }
+            if detailHints.contains(where: { prefix.contains($0) }) { break }
+            let rest = String(s[hit.end...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.isEmpty { break }
+            s = rest
+        }
+        return s
+    }
 }
 
 struct DeliveryAddressView: View {
