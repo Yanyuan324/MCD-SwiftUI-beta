@@ -47,6 +47,21 @@ final class McdNativeWalletBridge: ObservableObject {
     @Published var refreshToken = 0
     @Published var provisioningMessage: String?
 
+    // Cloud (official login) display data. Each is filled only when the
+    // matching login-mode switch is on; clearing the account clears all.
+    @Published var cloudProfile: McdCloudProfile?
+    @Published var cloudOrders: [McdCloudOrder] = []
+    @Published var cloudOrderHasNext = false
+    @Published var cloudOrderLoading = false
+    @Published var cloudOrderLoaded = false
+    @Published var cloudAddresses: [McdCloudAddress] = []
+    @Published var cloudBadges: McdCloudBadgeSummary?
+    @Published var cloudCoupons: [McdCloudCoupon] = []
+    @Published var cloudFavorites: [McdCloudFavoriteStore] = []
+    @Published var cloudMenuCategories: [McdCloudMenuCategory] = []
+    @Published var cloudStatus: String?
+    private var cloudOrderCursor = ""
+
     private var client: McdNativePayClient?
     private var session: McdOfficialSession?
     private var material: McdSigningMaterial?
@@ -87,6 +102,7 @@ final class McdNativeWalletBridge: ObservableObject {
                 isLoggedIn = false
                 loginAvailable = false
                 walletBalanceCents = nil
+                clearCloudData()
                 return
             }
             material = loadedMaterial
@@ -116,6 +132,7 @@ final class McdNativeWalletBridge: ObservableObject {
                 configured = false
                 isLoggedIn = false
                 walletBalanceCents = nil
+                clearCloudData()
             }
         } catch {
             client = nil
@@ -132,6 +149,7 @@ final class McdNativeWalletBridge: ObservableObject {
     func importProvisioning(_ json: String) async -> Bool {
         do {
             accountGeneration += 1
+            clearCloudData()
             clearPendingExternal()
             guard let data = json.data(using: .utf8), !data.isEmpty else {
                 provisioningMessage = "配置内容为空"
@@ -216,6 +234,7 @@ final class McdNativeWalletBridge: ObservableObject {
         loginAvailable = false
         smsRequested = false
         walletBalanceCents = nil
+        clearCloudData()
         statusText = nil
         loginStatus = nil
         provisioningMessage = "本机配置已清除"
@@ -258,6 +277,7 @@ final class McdNativeWalletBridge: ObservableObject {
         do {
             let result = try await loginClient.submitCode(code)
             accountGeneration += 1
+            clearCloudData()
             try McdKeychain.save(result.session, account: "official-session")
             try? McdKeychain.delete(account: "mcd-native-refresh-claimed")
             await loadConfiguration()
@@ -337,6 +357,124 @@ final class McdNativeWalletBridge: ObservableObject {
             if await refreshSession() { await fetchWalletBalance(allowRefresh: false) }
         } catch {
             loginStatus = error.localizedDescription
+        }
+    }
+
+
+    // MARK: - Cloud display data (login mode)
+
+    func clearCloudData() {
+        cloudProfile = nil
+        cloudOrders = []
+        cloudOrderCursor = ""
+        cloudOrderHasNext = false
+        cloudOrderLoading = false
+        cloudOrderLoaded = false
+        cloudAddresses = []
+        cloudBadges = nil
+        cloudCoupons = []
+        cloudFavorites = []
+        cloudMenuCategories = []
+        cloudStatus = nil
+    }
+
+    /// Runs one read-only cloud call, refreshing an expired session once.
+    /// Returns nil when not logged in or the call failed; the failure reason
+    /// lands in cloudStatus and never clears already shown data.
+    private func cloudCall<T>(_ operation: (McdNativePayClient) async throws -> T) async -> T? {
+        guard let client else { return nil }
+        let generation = accountGeneration
+        do {
+            let value = try await operation(client)
+            return generation == accountGeneration ? value : nil
+        } catch McdNativePayError.sessionExpired {
+            guard await refreshSession(), generation == accountGeneration,
+                  let refreshed = self.client else {
+                if generation == accountGeneration {
+                    cloudStatus = "官方登录已过期，请在登录模式里重新短信登录"
+                    AppLog.log("cloud", "官方登录已过期")
+                }
+                return nil
+            }
+            do {
+                let value = try await operation(refreshed)
+                return generation == accountGeneration ? value : nil
+            } catch {
+                if generation == accountGeneration { cloudStatus = error.localizedDescription }
+                AppLog.log("cloud", "云端请求失败：\(error.localizedDescription)")
+                return nil
+            }
+        } catch {
+            if generation == accountGeneration { cloudStatus = error.localizedDescription }
+                AppLog.log("cloud", "云端请求失败：\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func loadCloudProfile() async {
+        if let profile = await cloudCall({ try await $0.cloudProfile() }) {
+            cloudProfile = profile
+        }
+    }
+
+    func loadCloudOrders(reset: Bool) async {
+        guard !cloudOrderLoading else { return }
+        if reset {
+            cloudOrderCursor = ""
+            cloudOrderHasNext = false
+            cloudOrderLoaded = false
+        } else if cloudOrderLoaded && !cloudOrderHasNext {
+            return
+        }
+        cloudOrderLoading = true
+        defer { cloudOrderLoading = false }
+        let cursor = cloudOrderCursor
+        guard let page = await cloudCall({ try await $0.cloudOrderPage(cursor: cursor) }) else { return }
+        if reset || cursor.isEmpty {
+            cloudOrders = page.orders
+        } else {
+            let known = Set(cloudOrders.map(\.orderId))
+            cloudOrders += page.orders.filter { !known.contains($0.orderId) }
+        }
+        cloudOrderCursor = page.nextCursor
+        cloudOrderHasNext = page.hasNext && !page.nextCursor.isEmpty && page.nextCursor != cursor && !page.orders.isEmpty
+        cloudOrderLoaded = true
+    }
+
+    func loadCloudAddresses() async {
+        if let addresses = await cloudCall({ try await $0.cloudAddresses() }) {
+            cloudAddresses = addresses
+        }
+    }
+
+    func loadCloudBadges() async {
+        if let badges = await cloudCall({ try await $0.cloudBadges() }) {
+            cloudBadges = badges
+        }
+    }
+
+    func loadCloudCoupons() async {
+        if let coupons = await cloudCall({ try await $0.cloudCoupons() }) {
+            cloudCoupons = coupons
+        }
+    }
+
+    func loadCloudFavorites(latitude: Double?, longitude: Double?) async {
+        cloudFavorites = []
+        if let stores = await cloudCall({ try await $0.cloudFavoriteStores(latitude: latitude, longitude: longitude) }) {
+            cloudFavorites = stores
+        }
+    }
+
+    func loadCloudMenu(storeCode: String, date: String, time: String, dayPartCode: Int, orderType: Int) async {
+        cloudMenuCategories = []
+        if let categories = await cloudCall({
+            try await $0.cloudMenu(
+                storeCode: storeCode, date: date, time: time,
+                dayPartCode: dayPartCode, orderType: orderType
+            )
+        }) {
+            cloudMenuCategories = categories
         }
     }
 
