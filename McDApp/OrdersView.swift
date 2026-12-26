@@ -550,7 +550,7 @@ struct OrderDetailView: View {
                         Text(pickupCode.isEmpty ? "订单详情" : pickupCode)
                             .font(.system(size: 44, weight: .bold))
                         if !pickupCode.isEmpty {
-                            Text("订单号")
+                            Text("取餐号")
                                 .font(.caption2).bold()
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(Color.red).foregroundStyle(.white)
