@@ -6809,6 +6809,7 @@ struct MineView: View {
         NavigationStack {
             List {
                 Section {
+                    VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 14) {
                         Button { showPhotoPicker = true } label: {
                             ZStack(alignment: .bottomTrailing) {
@@ -6875,8 +6876,37 @@ struct MineView: View {
                         Spacer()
                     }
                     .padding(.top, 10)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, cloudBadgesEnabled ? 6 : 14)
                     .frame(minHeight: 112)
+                    if cloudBadgesEnabled {
+                        NavigationLink {
+                            BadgesView()
+                        } label: {
+                            HStack(spacing: 8) {
+                                if let summary = wallet.cloudBadges {
+                                    ForEach(summary.badges.filter(\.unlocked).prefix(8)) { badge in
+                                        AsyncImage(url: URL(string: normalizeImageURL(badge.imageURL))) { img in
+                                            img.resizable().scaledToFit()
+                                        } placeholder: {
+                                            Image(systemName: "rosette").foregroundStyle(.gray)
+                                        }
+                                        .frame(width: 34, height: 34)
+                                    }
+                                    Text("已点亮 \(summary.activatedCount)/\(summary.totalCount)")
+                                        .font(.caption.bold()).foregroundStyle(.primary)
+                                } else {
+                                    Image(systemName: "rosette").foregroundStyle(.secondary)
+                                    Text("我的徽章").font(.caption.bold()).foregroundStyle(.primary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.bold()).foregroundStyle(.secondary)
+                            }
+                            .padding(.bottom, 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    }
                     .listRowBackground(Design.brandYellow)
                 }
                 Section {
@@ -6889,20 +6919,6 @@ struct MineView: View {
                         OrdersView()
                     } label: {
                         Label("我的订单", systemImage: "list.bullet.rectangle")
-                    }
-                    if cloudBadgesEnabled {
-                        NavigationLink {
-                            BadgesView()
-                        } label: {
-                            HStack {
-                                Label("我的徽章", systemImage: "rosette")
-                                Spacer()
-                                if let summary = wallet.cloudBadges {
-                                    Text("已点亮 \(summary.activatedCount)/\(summary.totalCount)")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
                     }
                     NavigationLink {
                         AddressManageView()
