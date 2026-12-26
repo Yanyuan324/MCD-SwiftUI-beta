@@ -27,15 +27,19 @@ struct DeliveryAddressView: View {
 
 
     func distanceMeters(_ addr: DeliveryAddress) -> Double? {
-        guard let loc = store.currentLocation, let lat = addr.latitude, let lng = addr.longitude,
-              lat != 0, lng != 0 else { return nil }
-        return loc.distance(from: CLLocation(latitude: lat, longitude: lng))
+        guard let lat = addr.latitude, let lng = addr.longitude, lat != 0, lng != 0 else { return nil }
+        let target = CLLocation(latitude: lat, longitude: lng)
+        if let s = store.selectedStore, let slat = s.latitude, let slng = s.longitude, slat != 0, slng != 0 {
+            return CLLocation(latitude: slat, longitude: slng).distance(from: target)
+        }
+        guard let loc = store.currentLocation else { return nil }
+        return loc.distance(from: target)
     }
     var nearAddresses: [DeliveryAddress] {
-        store.addresses.filter { (distanceMeters($0) ?? 0) <= 10000 }
+        store.addresses.filter { (distanceMeters($0) ?? 0) <= 5000 }
     }
     var farAddresses: [DeliveryAddress] {
-        store.addresses.filter { (distanceMeters($0) ?? 0) > 10000 }
+        store.addresses.filter { (distanceMeters($0) ?? 0) > 5000 }
     }
     @ViewBuilder
     func addressRow(_ addr: DeliveryAddress) -> some View {
@@ -54,7 +58,7 @@ struct DeliveryAddressView: View {
                     Text(sub).font(.caption).foregroundStyle(.secondary)
                 }
                 if let d = distanceMeters(addr) {
-                    Text(d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000))
+                    Text(d < 1000 ? "距餐厅约 \(Int(d)) 米" : String(format: "距餐厅约 %.1f 公里", d / 1000))
                         .font(.caption).foregroundStyle(.orange)
                 }
             }
