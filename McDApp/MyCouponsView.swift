@@ -522,6 +522,7 @@ struct MyCouponsView: View {
     @State private var detailCoupon: MyCoupon?
     @State private var channelFilter: CouponChannelFilter = .all
     @AppStorage("couponBigCard") private var couponBigCard = true
+    @State private var cloudMergeText: String?
 
     var filteredCoupons: [MyCoupon] {
         switch channelFilter {
@@ -628,6 +629,8 @@ struct MyCouponsView: View {
                 if wallet.configured {
                     await wallet.loadCloudCoupons()
                     let originalCount = loaded.count
+                    var cloudAdded = 0
+                    var cloudFilled = 0
                     var matchedIndices = Set<Int>()
                     for cloud in wallet.cloudCoupons {
                         if let index = (0..<originalCount).first(where: { i in
@@ -638,6 +641,7 @@ struct MyCouponsView: View {
                         }) {
                             matchedIndices.insert(index)
                             if loaded[index].image.isEmpty || loaded[index].desc.isEmpty || loaded[index].expireTime.isEmpty {
+                                cloudFilled += 1
                                 loaded[index] = MyCoupon(
                                     id: loaded[index].id, name: loaded[index].name,
                                     desc: loaded[index].desc.isEmpty ? cloud.discountDesc : loaded[index].desc,
@@ -656,6 +660,7 @@ struct MyCouponsView: View {
                                     isOrderCoupon: loaded[index].isOrderCoupon)
                             }
                         } else if !cloud.title.isEmpty {
+                            cloudAdded += 1
                             loaded.append(MyCoupon(
                                 id: cloud.id.isEmpty ? "cloud-\(cloud.code)-\(loaded.count)" : "cloud-\(cloud.id)", name: cloud.title,
                                 desc: cloud.discountDesc,
@@ -672,6 +677,10 @@ struct MyCouponsView: View {
                         }
                     }
                     if !loaded.isEmpty { errorText = nil }
+                    cloudMergeText = cloudAdded + cloudFilled > 0
+                        ? "登录模式优惠券已合并：新增 \(cloudAdded) 张，补齐 \(cloudFilled) 张的图片/到期时间"
+                        : "登录模式优惠券已读取，与 MCP 一致，无新增"
+                    AppLog.log("cloud", cloudMergeText ?? "")
                 }
             }
             coupons = loaded
@@ -817,6 +826,16 @@ struct MyCouponsView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Design.pageBackground)
+        if let cloudMergeText {
+            HStack(spacing: 8) {
+                Image(systemName: "person.badge.key").foregroundStyle(.orange)
+                Text(cloudMergeText).font(.caption).lineLimit(2)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.10))
+        }
         Group {
         if couponBigCard {
             ScrollView {
