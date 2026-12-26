@@ -51,7 +51,7 @@ struct PaySheetView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     @Environment(\.openURL) var openURL
-    @StateObject private var nativeWallet = McdNativeWalletBridge()
+    @StateObject private var nativeWallet = McdNativeWalletBridge.shared
     let url: URL
     @State private var notice: String?
     @State private var showProvisioning = false
@@ -68,14 +68,14 @@ struct PaySheetView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 20) {
+            VStack(spacing: 14) {
                 Text("扫码付款").font(.title2.bold())
                 if let img = qrImage(from: jumpURL.absoluteString) {
                     Image(uiImage: img)
                         .interpolation(.none)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 260, height: 260)
+                        .frame(width: 205, height: 205)
                         .padding(16)
                         .background(Design.card)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -94,11 +94,31 @@ struct PaySheetView: View {
                         if nativeWallet.isPaying {
                             ProgressView()
                         } else {
-                            Text("App 内用麦钱包支付")
+                            if let cents = nativeWallet.walletBalanceCents {
+                                Text("麦钱包余额支付（\(String(format: "¥%.2f", Double(cents) / 100.0))）")
+                            } else {
+                                Text("App 内用麦钱包支付")
+                            }
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
+                    .foregroundStyle(.white)
+                    .controlSize(.large)
+                    .disabled(nativeWallet.isPaying || payIdFromPayURL(url).isEmpty || nativeWallet.walletBalanceCents == 0)
+                    Button {
+                        let orderId = orderIdFromPayURL(url)
+                        let payId = payIdFromPayURL(url)
+                        Task { await nativeWallet.payWithAlipay(orderId: orderId, payId: payId) }
+                    } label: {
+                        if nativeWallet.isPaying {
+                            ProgressView()
+                        } else {
+                            Text("App 内用支付宝付款")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 0.0, green: 0.67, blue: 0.96))
                     .foregroundStyle(.white)
                     .controlSize(.large)
                     .disabled(nativeWallet.isPaying || payIdFromPayURL(url).isEmpty)
@@ -150,7 +170,10 @@ struct PaySheetView: View {
                     Button("关闭") { dismiss() }
                 }
             }
-            .task { await nativeWallet.loadConfiguration() }
+            .task {
+                await nativeWallet.loadConfiguration()
+                if nativeWallet.configured { await nativeWallet.refreshWalletBalance() }
+            }
             .onChange(of: nativeWallet.refreshToken) { _, _ in
                 store.loadOrders()
             }

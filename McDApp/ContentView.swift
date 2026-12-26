@@ -6718,9 +6718,22 @@ struct SettingsView: View {
     @State private var claimResultText: String?
     @State private var qqHint: String?
     @State private var showMcpLogin = false
+    @ObservedObject var nativeWallet = McdNativeWalletBridge.shared
 
     var body: some View {
         Form {
+                Section {
+                    NavigationLink {
+                        McdNativeAccountView(wallet: nativeWallet)
+                    } label: {
+                        Label("官方账号与支付", systemImage: "person.badge.key")
+                    }
+                    Text(nativeWallet.configured ? "官方账号已登录，付款页可选用 App 内支付。" : nativeWallet.loginAvailable ? "官方登录组件已就绪，点上方进入登录。" : nativeWallet.activationAvailable ? "点上方输入一次激活码即可启用登录与支付。" : "点上方查看官方账号状态。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("官方 App 内支付")
+                }
                 Section {
 
                     HStack {
@@ -6833,6 +6846,7 @@ struct SettingsView: View {
             .sheet(isPresented: $showMcpLogin) {
                 McpLoginView()
             }
+            .task { await nativeWallet.loadConfiguration() }
             .alert("领券结果", isPresented: Binding(
                 get: { claimResultText != nil },
                 set: { if !$0 { claimResultText = nil } }
@@ -6849,5 +6863,4 @@ struct ShareItem: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
 }
-
 

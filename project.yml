@@ -6,6 +6,9 @@ options:
 packages:
   McdPayKit:
     path: LocalPackages/McdPayKit
+  AlipaySDK:
+    url: https://github.com/JarvanMo/AliPaySDK-SPM.git
+    revision: 61485eb20bdf3fcf69ee69d047a8bab13454608f
 targets:
   McDApp:
     type: application
@@ -14,17 +17,25 @@ targets:
       - McDApp
     dependencies:
       - package: McdPayKit
+      - package: AlipaySDK
+        product: AlipaySDK
     info:
       path: McDApp/Info.plist
       properties:
         LSApplicationQueriesSchemes:
           - mcdapp
+          - alipay
+          - alipays
           - weixin
           - mqq
           - mqqapi
           - loadcontroller
           - altstore
           - sidestore
+        CFBundleURLTypes:
+          - CFBundleURLName: com.yanyuan.mcd.alipay
+            CFBundleURLSchemes:
+              - yanyuanmcd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yanyuan.mcd

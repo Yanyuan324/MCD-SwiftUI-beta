@@ -1,48 +1,115 @@
+import CryptoKit
 import Foundation
 import McdPayKit
 import SwiftUI
 import UIKit
 
+/// Bootstrap data is either imported manually or decrypted from an optional
+/// sealed resource that exists only in a personal build. No value from this
+/// structure is logged or written to UserDefaults.
 private struct McdProvisioningBundle: Codable {
-    let session: McdOfficialSession
+    let session: McdOfficialSession?
     let material: McdSigningMaterial
+    let loginKeyHex: String?
+    let device: McdLoginDeviceContext?
 }
 
-/// UI state bridge for the native McWallet payment path.
+private struct McdSealedBootstrap: Codable {
+    let v: Int
+    let sealed: String
+}
+
+/// Shared UI state for the official account and in-app payment paths.
 ///
-/// Provisioning writes two Keychain records (not UserDefaults, not source):
-///   account "official-session"   -> McdOfficialSession
-///   account "signing-material"   -> McdSigningMaterial
-/// Until both exist the existing official-app jump remains the only path.
+/// Keychain records (service is owned by McdKeychain):
+///   "official-session" -> McdOfficialSession
+///   "signing-material" -> McdSigningMaterial
+///   "login-key"        -> McdLoginKeyMaterial
+///   "login-device"     -> McdLoginDeviceContext
 @MainActor
 final class McdNativeWalletBridge: ObservableObject {
+    static let shared = McdNativeWalletBridge()
+
     @Published var configured = false
+    @Published var isLoggedIn = false
+    @Published var loginAvailable = false
+    @Published var activationAvailable = false
+    @Published var smsRequested = false
+    @Published var isRequestingSMS = false
+    @Published var isLoggingIn = false
+    @Published var isRefreshing = false
     @Published var isPaying = false
+    @Published var walletBalanceCents: Int?
     @Published var statusText: String?
+    @Published var loginStatus: String?
     @Published var refreshToken = 0
     @Published var provisioningMessage: String?
 
     private var client: McdNativePayClient?
+    private var session: McdOfficialSession?
+    private var material: McdSigningMaterial?
+    private var loginClient: McdLoginClient?
+    private var pendingExternalOrder: (orderId: String, payId: String)?
+
+    private init() {
+        activationAvailable = Bundle.main.url(forResource: "McdBootstrap", withExtension: "json") != nil
+    }
 
     func loadConfiguration() async {
         do {
-            guard let session = try McdKeychain.load(McdOfficialSession.self, account: "official-session"),
-                  let material = try McdKeychain.load(McdSigningMaterial.self, account: "signing-material") else {
+            guard let loadedMaterial = try McdKeychain.load(
+                McdSigningMaterial.self, account: "signing-material"
+            ) else {
+                material = nil
+                session = nil
+                client = nil
+                loginClient = nil
                 configured = false
+                isLoggedIn = false
+                loginAvailable = false
+                walletBalanceCents = nil
                 return
             }
-            client = try McdNativePayClient(session: session, material: material)
-            configured = true
+            material = loadedMaterial
+            let key = try? McdKeychain.load(McdLoginKeyMaterial.self, account: "login-key")
+            let device = try? McdKeychain.load(McdLoginDeviceContext.self, account: "login-device")
+            if let key, let device {
+                do {
+                    loginClient = try McdLoginClient(material: loadedMaterial, loginKey: key, device: device)
+                    loginAvailable = true
+                } catch {
+                    loginClient = nil
+                    loginAvailable = false
+                    loginStatus = error.localizedDescription
+                }
+            } else {
+                loginClient = nil
+                loginAvailable = false
+            }
+            if let loadedSession = try McdKeychain.load(McdOfficialSession.self, account: "official-session") {
+                session = loadedSession
+                client = try McdNativePayClient(session: loadedSession, material: loadedMaterial)
+                configured = true
+                isLoggedIn = true
+            } else {
+                session = nil
+                client = nil
+                configured = false
+                isLoggedIn = false
+                walletBalanceCents = nil
+            }
         } catch {
             client = nil
+            loginClient = nil
             configured = false
+            isLoggedIn = false
+            loginAvailable = false
             statusText = error.localizedDescription
         }
     }
 
-    /// Stores the two private records in this app's Keychain. Input is never
-    /// logged or persisted outside Keychain. Extra fields in the source JSON
-    /// (for example a diagnostic note) are ignored by Codable.
+    // MARK: - Provisioning
+
     func importProvisioning(_ json: String) async -> Bool {
         do {
             guard let data = json.data(using: .utf8), !data.isEmpty else {
@@ -50,67 +117,355 @@ final class McdNativeWalletBridge: ObservableObject {
                 return false
             }
             let bundle = try JSONDecoder().decode(McdProvisioningBundle.self, from: data)
-            try McdKeychain.save(bundle.session, account: "official-session")
-            do {
-                try McdKeychain.save(bundle.material, account: "signing-material")
-            } catch {
-                try? McdKeychain.delete(account: "official-session")
-                throw error
+            try McdKeychain.save(bundle.material, account: "signing-material")
+            if let newSession = bundle.session {
+                try McdKeychain.save(newSession, account: "official-session")
             }
+            if let loginKeyHex = bundle.loginKeyHex {
+                _ = try McdLoginCipher.key(fromHex: loginKeyHex)
+                try McdKeychain.save(McdLoginKeyMaterial(keyHex: loginKeyHex), account: "login-key")
+            }
+            if let device = bundle.device {
+                try McdKeychain.save(device, account: "login-device")
+            }
+            try? McdKeychain.delete(account: "mcd-native-refresh-claimed")
             await loadConfiguration()
-            if configured {
-                provisioningMessage = "已保存到本机 Keychain，原生支付入口已启用"
+            if configured || loginAvailable {
+                provisioningMessage = configured
+                    ? "已保存到本机 Keychain，官方账号与支付已就绪"
+                    : "已保存到本机 Keychain，官方账号登录已就绪"
                 return true
             }
-            provisioningMessage = "已保存，但配置校验未通过：\(statusText ?? "字段不完整")"
+            provisioningMessage = "配置已写入，但仍缺少可用的支付或登录参数"
             return false
         } catch {
-            provisioningMessage = "导入失败：配置不是有效的 JSON 或字段不完整"
+            provisioningMessage = "导入失败：配置格式不正确或字段不完整"
+            return false
+        }
+    }
+
+    /// Personal builds may carry AES-GCM sealed bootstrap data. The passphrase
+    /// is never persisted; a successful activation writes only to Keychain.
+    func activateBootstrap(passphrase: String) async -> Bool {
+        let normalized = passphrase.uppercased().filter { $0.isLetter || $0.isNumber }
+        guard !normalized.isEmpty else {
+            provisioningMessage = "请输入激活码"
+            return false
+        }
+        guard let url = Bundle.main.url(forResource: "McdBootstrap", withExtension: "json"),
+              let raw = try? Data(contentsOf: url),
+              let sealed = try? JSONDecoder().decode(McdSealedBootstrap.self, from: raw),
+              sealed.v == 1, let combined = Data(base64Encoded: sealed.sealed) else {
+            provisioningMessage = "此安装包不含激活数据"
+            return false
+        }
+        do {
+            let digest = SHA256.hash(data: Data(normalized.utf8))
+            let box = try AES.GCM.SealedBox(combined: combined)
+            let plain = try AES.GCM.open(box, using: SymmetricKey(data: digest))
+            guard let json = String(data: plain, encoding: .utf8) else {
+                provisioningMessage = "激活数据格式不正确"
+                return false
+            }
+            let ok = await importProvisioning(json)
+            if ok {
+                provisioningMessage = configured
+                    ? "激活成功，官方账号已登录并启用付款"
+                    : "激活成功，官方账号登录已就绪"
+            }
+            return ok
+        } catch {
+            provisioningMessage = "激活码不正确或激活数据损坏"
             return false
         }
     }
 
     func clearProvisioning() async {
-        try? McdKeychain.delete(account: "signing-material")
-        try? McdKeychain.delete(account: "official-session")
+        for account in ["signing-material", "official-session", "login-key", "login-device"] {
+            try? McdKeychain.delete(account: account)
+        }
         client = nil
+        loginClient = nil
+        session = nil
+        material = nil
+        pendingExternalOrder = nil
         configured = false
+        isLoggedIn = false
+        loginAvailable = false
+        smsRequested = false
+        walletBalanceCents = nil
         statusText = nil
+        loginStatus = nil
         provisioningMessage = "本机配置已清除"
     }
 
+    // MARK: - Official SMS account login
+
+    func requestNativeSMS(phone: String) async -> Bool {
+        guard !isRequestingSMS, !isLoggingIn else { return false }
+        guard let loginClient else {
+            loginStatus = "此安装包尚未就绪官方登录组件"
+            return false
+        }
+        isRequestingSMS = true
+        defer { isRequestingSMS = false }
+        do {
+            _ = try await loginClient.requestSMS(phone: phone)
+            smsRequested = true
+            loginStatus = "验证码短信已发送，请查看本人手机；验证码只提交一次"
+            return true
+        } catch {
+            smsRequested = false
+            loginStatus = error.localizedDescription
+            return false
+        }
+    }
+
+    func submitNativeSMS(phone: String, code: String) async -> Bool {
+        guard !isLoggingIn else { return false }
+        guard let loginClient else {
+            loginStatus = "此安装包尚未就绪官方登录组件"
+            return false
+        }
+        isLoggingIn = true
+        defer { isLoggingIn = false }
+        do {
+            let result = try await loginClient.submitCode(code)
+            try McdKeychain.save(result.session, account: "official-session")
+            try? McdKeychain.delete(account: "mcd-native-refresh-claimed")
+            await loadConfiguration()
+            guard configured else {
+                loginStatus = statusText ?? "登录已返回，但本机配置保存失败"
+                return false
+            }
+            smsRequested = false
+            loginStatus = "登录成功，官方账号会话已保存到本机 Keychain"
+            return true
+        } catch {
+            loginStatus = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Rotates the refresh credential at most once. A durable claim is written
+    /// before the POST so an interrupted/ambiguous response cannot resend it.
+    func refreshSession() async -> Bool {
+        guard !isRefreshing else { return false }
+        guard let current = session, let material else {
+            loginStatus = "当前没有可刷新的官方会话"
+            return false
+        }
+        guard let refresh = current.refreshToken, !refresh.isEmpty else {
+            loginStatus = McdSessionRefreshError.refreshTokenMissing.localizedDescription
+            return false
+        }
+        let defaults = UserDefaults.standard
+        let claimKey = "mcd-native-refresh-claimed"
+        let fingerprint = Self.digestHex(current.sid + "\n" + refresh)
+        if defaults.string(forKey: claimKey) == fingerprint {
+            loginStatus = "上次刷新结果不确定，旧刷新凭据不会再次提交；请用短信重新登录"
+            return false
+        }
+        defaults.set(fingerprint, forKey: claimKey)
+        isRefreshing = true
+        defer { isRefreshing = false }
+        do {
+            let next = try await McdSessionRefresher(material: material).refresh(current)
+            // Commit the rotated candidate before doing any other work.
+            try McdKeychain.save(next, account: "official-session")
+            session = next
+            client = try McdNativePayClient(session: next, material: material)
+            configured = true
+            isLoggedIn = true
+            defaults.removeObject(forKey: claimKey)
+            loginStatus = "登录会话已安全续期"
+            return true
+        } catch {
+            loginStatus = error.localizedDescription
+            return false
+        }
+    }
+
+    func refreshWalletBalance() async {
+        guard let client else { return }
+        do {
+            let cents = try await client.walletBalanceCents()
+            walletBalanceCents = cents
+            loginStatus = "官方账号在线，麦钱包余额 \(yuan(cents))"
+        } catch McdNativePayError.sessionExpired {
+            loginStatus = "官方登录已过期，正在尝试刷新…"
+            if await refreshSession() { await refreshWalletBalance() }
+        } catch {
+            loginStatus = error.localizedDescription
+        }
+    }
+
+    // MARK: - Stored-value McWallet payment
+
     func pay(orderId: String, payId: String, expectedAmountCents: Int? = nil) async {
-        guard let client else {
-            statusText = "尚未导入本人官方客户端会话"
+        guard !isPaying else { return }
+        guard client != nil else {
+            statusText = "请先登录麦当劳官方账号"
             return
         }
-        guard !isPaying else { return }
         isPaying = true
-        statusText = "正在核对订单、收银台和麦钱包余额…"
         defer { isPaying = false }
+        await performWalletPay(orderId: orderId, payId: payId, expectedAmountCents: expectedAmountCents, allowRefresh: true)
+    }
+
+    private func performWalletPay(orderId: String, payId: String, expectedAmountCents: Int?, allowRefresh: Bool) async {
+        guard let client else { return }
+        statusText = "正在核对订单、收银台和麦钱包余额…"
         do {
             let outcome = try await client.pay(
                 orderId: orderId, payId: payId, expectedAmountCents: expectedAmountCents
             )
-            switch outcome {
-            case .paid(let amountCents, let walletDeltaCents):
-                statusText = "麦钱包支付成功：\(yuan(amountCents))，余额减少 \(yuan(walletDeltaCents))"
-                refreshToken += 1
-            case .officialPaidButNotReconciled:
-                statusText = "官方收银台显示已支付；请刷新官方订单确认，不要重复支付"
-                refreshToken += 1
-            case .pending(let orderStatus, let cashierStatus, _):
-                statusText = "支付结果确认中（订单：\(orderStatus ?? "-")，收银台：\(cashierStatus ?? "-")）。不要重复支付，稍后刷新订单。"
-                refreshToken += 1
-            case .officialVerificationRequired:
-                statusText = "官方要求支付密码或风险验证，本次未发起扣款。请用下方官方 App 完成。"
-            case .unknown(let reason):
-                statusText = "结果未知：\(reason)"
-                refreshToken += 1
+            showOutcome(outcome)
+        } catch McdNativePayError.sessionExpired where allowRefresh {
+            statusText = "登录已过期，正在刷新会话…"
+            if await refreshSession() {
+                await performWalletPay(orderId: orderId, payId: payId, expectedAmountCents: expectedAmountCents, allowRefresh: false)
+            } else {
+                statusText = loginStatus ?? "登录已过期，请重新登录"
             }
         } catch {
             statusText = error.localizedDescription
         }
+    }
+
+    private func showOutcome(_ outcome: McdNativePaymentOutcome) {
+        switch outcome {
+        case .paid(let amountCents, let walletDeltaCents):
+            statusText = "麦钱包支付成功：\(yuan(amountCents))，余额减少 \(yuan(walletDeltaCents))"
+            walletBalanceCents = max(0, (walletBalanceCents ?? (walletDeltaCents + amountCents)) - walletDeltaCents)
+            refreshToken += 1
+        case .officialPaidButNotReconciled:
+            statusText = "官方收银台显示已支付；请刷新官方订单确认，不要重复支付"
+            refreshToken += 1
+        case .pending(let orderStatus, let cashierStatus, let cents):
+            statusText = "支付结果确认中（订单：\(orderStatus ?? "-")，收银台：\(cashierStatus ?? "-")）。不要重复支付，稍后刷新订单。"
+            if let cents { walletBalanceCents = cents }
+            refreshToken += 1
+        case .officialVerificationRequired:
+            statusText = "官方要求支付密码或风险验证，本次未发起扣款。请用下方官方 App 完成。"
+        case .unknown(let reason):
+            statusText = "结果未知：\(reason)"
+            refreshToken += 1
+        }
+    }
+
+    // MARK: - External Alipay prepared by the official cashier
+
+    func payWithAlipay(orderId: String, payId: String) async {
+        guard !isPaying else { return }
+        guard client != nil else {
+            statusText = "请先登录麦当劳官方账号"
+            return
+        }
+        isPaying = true
+        defer { isPaying = false }
+        await performExternal(orderId: orderId, payId: payId, allowRefresh: true)
+    }
+
+    private func performExternal(orderId: String, payId: String, allowRefresh: Bool) async {
+        guard let client else { return }
+        statusText = "正在向官方收银台准备支付宝订单…"
+        do {
+            let instruction = try await client.beginExternalPayment(
+                orderId: orderId, payId: payId, channel: .alipay
+            )
+            switch instruction {
+            case .alipay(let payload):
+                pendingExternalOrder = (orderId, payId)
+                statusText = "正在打开支付宝，请在支付宝中确认付款…"
+                McdAlipayLauncher.pay(orderInfo: payload.orderInfo)
+            case .wechat:
+                statusText = "当前版本未启用微信支付，请使用支付宝或官方 App"
+            case .officialVerificationRequired:
+                statusText = "官方要求支付密码或风险验证，本次未启动支付宝付款。请用下方官方 App 完成。"
+            case .alreadyAttempted(let outcome):
+                showExternalOutcome(outcome, sdkStatus: nil)
+            case .unknown(let reason):
+                statusText = "结果未知：\(reason)。请只读查询官方订单，不要重复付款。"
+            }
+        } catch McdNativePayError.sessionExpired where allowRefresh {
+            statusText = "登录已过期，正在刷新会话…"
+            if await refreshSession() {
+                await performExternal(orderId: orderId, payId: payId, allowRefresh: false)
+            } else {
+                statusText = loginStatus ?? "登录已过期，请重新登录"
+            }
+        } catch {
+            statusText = error.localizedDescription
+        }
+    }
+
+    func receiveAlipayResult(status: String, memo: String?) {
+        guard let pending = pendingExternalOrder else { return }
+        pendingExternalOrder = nil
+        Task { await reconcileExternal(orderId: pending.orderId, payId: pending.payId, sdkStatus: status) }
+    }
+
+    private func reconcileExternal(orderId: String, payId: String, sdkStatus: String) async {
+        guard !isPaying, let client else {
+            statusText = "支付宝已返回（状态 \(sdkStatus)），请刷新官方订单核对，不要重复付款"
+            return
+        }
+        isPaying = true
+        defer { isPaying = false }
+        statusText = sdkStatus == "9000" ? "支付宝返回成功，正在向官方收银台核对…" : "正在核对官方订单状态…"
+        var outcome = await client.reconcileRemembered(orderId: orderId, payId: payId)
+        for delay in [0.8, 1.5, 2.5] {
+            guard let current = outcome else { break }
+            if case .pending = current {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                outcome = await client.reconcileRemembered(orderId: orderId, payId: payId)
+            } else {
+                break
+            }
+        }
+        guard let outcome else {
+            statusText = "没有找到本机支付记录，请直接查看官方订单，不要重复付款"
+            return
+        }
+        showExternalOutcome(outcome, sdkStatus: sdkStatus)
+    }
+
+    private func showExternalOutcome(_ outcome: McdNativePaymentOutcome, sdkStatus: String?) {
+        switch outcome {
+        case .paid(let amount, let delta):
+            statusText = "支付成功：\(yuan(amount))，钱包余额减少 \(yuan(delta))"
+            refreshToken += 1
+        case .officialPaidButNotReconciled:
+            statusText = "付款成功：官方收银台已确认订单已支付。"
+            refreshToken += 1
+        case .pending(let orderStatus, let cashierStatus, let cents):
+            if let cents { walletBalanceCents = cents }
+            switch sdkStatus {
+            case "9000":
+                statusText = "支付宝提示支付成功，但官方收银台尚未确认（\(cashierStatus ?? "-")）。请勿重复付款，稍后刷新官方订单。"
+                refreshToken += 1
+            case "6001":
+                statusText = "已取消支付宝付款，本应用没有完成扣款。订单仍可在官方 App 继续支付。"
+            case "8000", "6004", "8003":
+                statusText = "支付宝正在处理付款，官方状态确认中（\(cashierStatus ?? "-")）。请勿重复付款，稍后刷新订单。"
+                refreshToken += 1
+            default:
+                statusText = "付款未完成或结果待确认（支付宝状态 \(sdkStatus ?? "-")，收银台 \(cashierStatus ?? "-")）。请到官方订单核对，不要重复付款。"
+                refreshToken += 1
+            }
+        case .officialVerificationRequired:
+            statusText = "官方要求额外安全验证，请打开下方官方 App 继续。"
+        case .unknown(let reason):
+            statusText = "结果待确认：\(reason)"
+            refreshToken += 1
+        }
+    }
+
+    // MARK: - Formatting
+
+    private static func digestHex(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private func yuan(_ cents: Int) -> String {
@@ -118,9 +473,8 @@ final class McdNativeWalletBridge: ObservableObject {
     }
 }
 
-/// Owner-only configuration screen. It accepts the provisioning JSON through
-/// the local clipboard, stores it in this app's Keychain, and never sends it
-/// over the network or prints it to logs.
+/// Owner-only manual fallback. Normal personal installs use the sealed
+/// bootstrap and official SMS login screens instead.
 struct McdNativePayProvisioningView: View {
     @ObservedObject var wallet: McdNativeWalletBridge
     @Environment(\.dismiss) private var dismiss
@@ -131,7 +485,7 @@ struct McdNativePayProvisioningView: View {
         NavigationStack {
             Form {
                 Section {
-                    Text("仅用于本人设备。把本机生成的配置 JSON 粘贴到下方并保存；内容只写入 App 自己的 Keychain，不上传、不打印。请勿分享配置文件。")
+                    Text("仅用于本人设备。配置只写入 App 自己的 Keychain，不上传、不打印。请勿分享配置文件。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
