@@ -1803,11 +1803,15 @@ struct MenuView: View {
                         .font(.headline)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Button("切换") { if let onSwitch { onSwitch() } else { dismiss() } }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .layoutPriority(1)
+                    Button { if let onSwitch { onSwitch() } else { dismiss() } } label: {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                    .accessibilityLabel("切换餐厅")
                     Spacer(minLength: 0)
                 }
                 if let d = store.selectedStore?.distanceText, !d.isEmpty {
