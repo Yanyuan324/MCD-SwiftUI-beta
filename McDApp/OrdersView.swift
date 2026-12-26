@@ -552,18 +552,14 @@ struct OrderDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if isCancelled {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("已取消")
-                                .font(.system(size: 34, weight: .bold))
-                            Label(cancelReason, systemImage: "checkmark.circle")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        // 右上角装饰图位置预留，等确认生成图后再放
-                        Color.clear.frame(width: 120, height: 80)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("已取消")
+                            .font(.system(size: 34, weight: .bold))
+                        Label(cancelReason, systemImage: "checkmark.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: 170, minHeight: 150, alignment: .topLeading)
                     .padding(.horizontal)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
@@ -658,6 +654,16 @@ struct OrderDetailView: View {
 
             }
             .padding(.vertical, 12)
+            .background(alignment: .topTrailing) {
+                if isCancelled {
+                    Image("CancelledMascot")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 310)
+                        .offset(x: 50, y: -28)
+                        .allowsHitTesting(false)
+                }
+            }
         }
         .background(Color.gray.opacity(0.08))
         .navigationBarTitleDisplayMode(.inline)
