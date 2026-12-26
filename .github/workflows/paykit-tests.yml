@@ -8,16 +8,12 @@ on:
 permissions:
   contents: read
 jobs:
-  swift-test:
+  test-and-build:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Run McdPayKit tests
         run: swift test --package-path LocalPackages/McdPayKit
-  app-build:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate Xcode project
