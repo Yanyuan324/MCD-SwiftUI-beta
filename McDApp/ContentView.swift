@@ -20,6 +20,7 @@ struct Store: Identifiable {
     let distance: Double?
     var latitude: Double? = nil
     var longitude: Double? = nil
+    var image: String = ""
     var distanceText: String {
         guard let d = distance, d > 0 else { return "" }
         return d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000)
@@ -256,7 +257,8 @@ final class AppStore: ObservableObject {
                     beCode: item.str(["beCode"]),
                     distance: item.field(["distance"])?.number,
                     latitude: item.field(["latitude", "lat", "storeLatitude", "poiLatitude", "y"])?.number,
-                    longitude: item.field(["longitude", "lng", "lon", "storeLongitude", "poiLongitude", "x"])?.number
+                    longitude: item.field(["longitude", "lng", "lon", "storeLongitude", "poiLongitude", "x"])?.number,
+                    image: findImageURL(item)
                 ))
             }
         }
@@ -1068,7 +1070,8 @@ struct StorePickerView: View {
                                 store.loadMenu()
                                 dismiss()
                             } label: {
-                                HStack {
+                                HStack(spacing: 12) {
+                                    ProductImageView(image: s.image, size: 56)
                                     VStack(alignment: .leading) {
                                         Text(s.name).foregroundStyle(.primary)
                                         if !s.address.isEmpty {
@@ -1120,7 +1123,8 @@ struct SearchStoresView: View {
                             store.loadMenu()
                             dismiss()
                         } label: {
-                            HStack {
+                            HStack(spacing: 12) {
+                                ProductImageView(image: s.image, size: 56)
                                 VStack(alignment: .leading) {
                                     Text(s.name).foregroundStyle(.primary)
                                     if !s.address.isEmpty {
@@ -2228,6 +2232,9 @@ struct MineView: View {
                                 .foregroundStyle(.primary)
                             }
                             .buttonStyle(.plain)
+                            Text("头像和昵称只在本地生效")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                         Spacer()
                     }
@@ -2276,6 +2283,8 @@ struct MineView: View {
                     let v = draftNickname.trimmingCharacters(in: .whitespacesAndNewlines)
                     nickname = v.isEmpty ? "麦当当用户" : v
                 }
+            } message: {
+                Text("头像和昵称只在本地生效，不会同步到麦当劳账号")
             }
             .toolbar {
                 Button("刷新") { store.loadMine() }
