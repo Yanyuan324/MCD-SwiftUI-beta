@@ -52,6 +52,7 @@ struct LotteryView: View {
     @State private var drawing = false
     @State private var drawProgress = 0
     @State private var drawingTen = false
+    @State private var drawingConcurrent = false
     @State private var tenResults: [TenDrawResult] = []
     @State private var showTenResults = false
     @State private var resultText: String?
@@ -235,7 +236,7 @@ struct LotteryView: View {
         }
     }
 
-    func drawOnce() async throws -> TenDrawResult {
+    func drawOnce(save: Bool = true) async throws -> TenDrawResult {
         let r = try await store.client.callTool(token: store.token, name: "draw-lottery", arguments: [:])
         let d = r.dict["data"] ?? r
         let msg = d.str(["message", "msg"]).isEmpty ? r.str(["message", "msg"]) : d.str(["message", "msg"])
@@ -257,7 +258,7 @@ struct LotteryView: View {
         } else {
             result = TenDrawResult(id: 0, win: false, text: genericMsg ? "没抽中" : msg)
         }
-        saveRecord(win: result.win, text: result.text, image: result.image)
+        if save { saveRecord(win: result.win, text: result.text, image: result.image) }
         return result
     }
 
@@ -313,6 +314,56 @@ struct LotteryView: View {
         }
     }
 
+    func drawTenConcurrent() {
+        guard !drawing else { return }
+        drawing = true
+        drawingTen = true
+        drawingConcurrent = true
+        drawProgress = 0
+        tenResults = []
+        Task {
+            defer { drawing = false; drawingTen = false; drawingConcurrent = false }
+            var collected: [TenDrawResult] = []
+            var failures: [String] = []
+            var succeeded: Set<Int> = []
+            await withTaskGroup(of: (Int, TenDrawResult?, String?).self) { group in
+                for i in 1...10 {
+                    group.addTask {
+                        do {
+                            let r = try await drawOnce(save: false)
+                            return (i, r, nil)
+                        } catch {
+                            return (i, nil, error.localizedDescription)
+                        }
+                    }
+                }
+                for await (i, r, failure) in group {
+                    drawProgress += 1
+                    if let r {
+                        succeeded.insert(i)
+                        collected.append(TenDrawResult(id: i, win: r.win, text: r.text, image: r.image))
+                    } else {
+                        let reason = failure ?? "抽奖失败"
+                        failures.append(reason)
+                        collected.append(TenDrawResult(id: i, win: false, text: "失败：\(reason)"))
+                    }
+                }
+            }
+            collected.sort { $0.id < $1.id }
+            for r in collected where succeeded.contains(r.id) {
+                saveRecord(win: r.win, text: r.text, image: r.image)
+            }
+            tenResults = collected
+            load()
+            store.loadPoints()
+            if failures.count == 10 {
+                errorText = failures.first ?? "十连抽并发失败"
+            } else {
+                showTenResults = true
+            }
+        }
+    }
+
     var body: some View {
         List {
             Section {
@@ -360,8 +411,8 @@ struct LotteryView: View {
                     } label: {
                         HStack {
                             Spacer()
-                            if drawing && drawingTen { ProgressView() }
-                            Text(drawing && drawingTen ? "十连抽 \(drawProgress)/10" : "十连抽").bold()
+                            if drawing && drawingTen && !drawingConcurrent { ProgressView() }
+                            Text(drawing && drawingTen && !drawingConcurrent ? "十连抽 \(drawProgress)/10" : "十连抽").bold()
                             Spacer()
                         }
                     }
@@ -369,6 +420,20 @@ struct LotteryView: View {
                     .tint(.red)
                     .foregroundStyle(.white)
                 }
+                .disabled(drawing || loading || eligible == false)
+                Button {
+                    drawTenConcurrent()
+                } label: {
+                    HStack {
+                        Spacer()
+                        if drawingConcurrent { ProgressView() }
+                        Text(drawingConcurrent ? "并发十连抽 \(drawProgress)/10" : "十连抽并发（临时测试）").bold()
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+                .foregroundStyle(.white)
                 .disabled(drawing || loading || eligible == false)
             }
             if !pool.isEmpty {
