@@ -13,6 +13,7 @@ struct CheckUpdateView: View {
     @State private var showSignerChoice = false
     @State private var shareURL: URL?
     @State private var downloadedURL: URL?
+    @State private var cacheText = "无"
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.6"
@@ -116,9 +117,23 @@ struct CheckUpdateView: View {
             downloadedURL = dest
             shareURL = dest
             statusText = "新版 \(latestVersion) 已下载，选个签名软件打开"
+            refreshCache()
         } catch {
             statusText = "下载失败：\(error.localizedDescription)"
         }
+    }
+
+
+    func refreshCache() {
+        let tmp = FileManager.default.temporaryDirectory
+        var total: Int64 = 0
+        if let files = try? FileManager.default.contentsOfDirectory(
+            at: tmp, includingPropertiesForKeys: [.fileSizeKey]) {
+            for f in files where f.lastPathComponent.hasPrefix("McDApp-") && f.pathExtension == "ipa" {
+                total += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
+        }
+        cacheText = total == 0 ? "无" : String(format: "%.1f MB", Double(total) / 1024 / 1024)
     }
 
     var latestText: String {
@@ -221,13 +236,37 @@ struct CheckUpdateView: View {
                 }
                 .padding(18)
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 24))
+
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("默认签名软件").font(.headline)
+                        Spacer()
+                        Picker("默认签名软件", selection: $defaultSigner) {
+                            Text("未设置").tag("")
+                            ForEach(signers) { signer in
+                                Text(signer.installed ? signer.name : "\(signer.name)（未安装）").tag(signer.id)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    .padding(.vertical, 8)
+                    Divider()
+                    HStack {
+                        Text("更新包缓存").font(.headline)
+                        Spacer()
+                        Text(cacheText).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 14)
+                }
+                .padding(.horizontal, 18)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 24))
             }
             .padding(16)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("检查更新")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if !checked { check() } }
+        .onAppear { refreshCache(); if !checked { check() } }
         .confirmationDialog("选个签名软件打开新版", isPresented: $showSignerChoice, titleVisibility: .visible) {
             ForEach(installedSigners) { signer in
                 Button(signer.name) { openSigner(signer) }
@@ -242,9 +281,11 @@ struct CheckUpdateView: View {
                 try? FileManager.default.removeItem(at: u)
                 downloadedURL = nil
             }
+            refreshCache()
         }) { item in
             ShareSheet(url: item.url) { _ in
                 statusText = "分享结束，更新包已删除"
+                refreshCache()
             }
         }
     }
