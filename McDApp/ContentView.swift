@@ -3021,11 +3021,8 @@ final class AppStore: ObservableObject {
                 self.lastOrderedFingerprint = self.cartFingerprint
                 self.payURL = url
                 self.errorText = nil
-                // Present the in-app payment sheet first. It keeps the QR and
-                // explicit "open official app" fallback, and gives the signed-in
-                // member access to native wallet/Alipay options without an
-                // automatic app switch hiding them.
-                self.payRequest = PayRequest(url: url)
+                let payOrderId = orderId.isEmpty ? orderIdFromPayURL(url) : orderId
+                openMcdCashier(orderId: payOrderId, onOpened: { self.markPayJump() }) { self.payRequest = PayRequest(url: url) }
                 let amount = Self.amountText(r) ?? formatPrice(quote.payable)
                 self.priceText = "订单已创建" + (orderId.isEmpty ? "" : "（订单号 \(orderId)）") + (amount.isEmpty ? "" : "，应付 \(amount)") + "。请在 15 分钟内付款，超时订单失效。"
             } else {
@@ -3105,7 +3102,8 @@ final class AppStore: ObservableObject {
             link = "https://m.mcd.cn/mcp/scanToPay?orderId=\(orderId)"
         }
         if let url = URL(string: link), link.hasPrefix("http") {
-            self.payRequest = PayRequest(url: url)
+            let payOrderId = orderId.isEmpty ? orderIdFromPayURL(url) : orderId
+            openMcdCashier(orderId: payOrderId, onOpened: { self.markPayJump() }) { self.payRequest = PayRequest(url: url) }
         } else {
             errorText = "没拿到这单的支付链接，去麦当劳 App 我的订单里付款吧"
         }
@@ -6728,13 +6726,13 @@ struct SettingsView: View {
                     NavigationLink {
                         McdNativeAccountView(wallet: nativeWallet)
                     } label: {
-                        Label("官方账号与支付", systemImage: "person.badge.key")
+                        Label("官方账号登录", systemImage: "person.badge.key")
                     }
-                    Text(nativeWallet.configured ? "官方账号已登录，付款页可选用 App 内支付。" : nativeWallet.loginAvailable ? "官方登录组件已就绪，点上方进入登录。" : nativeWallet.activationAvailable ? "点上方输入一次激活码即可启用登录与支付。" : "点上方查看官方账号状态。")
+                    Text(nativeWallet.configured ? "官方账号已登录，会话保存在本机。" : nativeWallet.loginAvailable ? "官方登录组件已就绪，点上方进入登录。" : nativeWallet.activationAvailable ? "点上方输入一次激活码即可启用官方登录。" : "点上方查看官方账号状态。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } header: {
-                    Text("官方 App 内支付")
+                    Text("麦当劳官方账号")
                 }
                 Section {
 

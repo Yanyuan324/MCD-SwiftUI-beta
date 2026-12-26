@@ -153,7 +153,7 @@ final class McdNativeWalletBridge: ObservableObject {
             await loadConfiguration()
             if configured || loginAvailable {
                 provisioningMessage = configured
-                    ? "已保存到本机 Keychain，官方账号与支付已就绪"
+                    ? "已保存到本机 Keychain，官方账号已就绪"
                     : "已保存到本机 Keychain，官方账号登录已就绪"
                 return true
             }
@@ -191,7 +191,7 @@ final class McdNativeWalletBridge: ObservableObject {
             let ok = await importProvisioning(json)
             if ok {
                 provisioningMessage = configured
-                    ? "激活成功，官方账号已登录并启用付款"
+                    ? "激活成功，官方账号已登录"
                     : "激活成功，官方账号登录已就绪"
             }
             return ok

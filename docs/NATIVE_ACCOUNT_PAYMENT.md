@@ -2,6 +2,15 @@
 
 更新时间：2026-12-27（Asia/Shanghai）。
 
+## 1.0.5 最终产品决定
+
+用户明确决定：既然真机已验证 App 内支付宝无法独立完成支付，**对外付款恢复原样，只跳转麦当劳官方 App；官方账号原生登录保留**。版本号在 1.1.4 之后特意设为 **1.0.5**，接手者不要误以为版本倒退或旧包。
+
+- `PayWebView.swift` 已恢复为最初上游版本：只有二维码、保存相册、复制链接和「打开麦当劳 App 付款」，没有麦钱包或支付宝按钮。
+- `ContentView.swift` 的下单后与订单详情「去支付」恢复原行为：先 `openMcdCashier` 跳官方 App；打不开才落到二维码付款页。
+- 登录 UI 的标题/文案已改成「麦当劳官方账号」「官方账号登录」，不再宣传 App 内支付。
+- `McdPayKit` 的支付协议、支付桥内部代码和 AlipaySDK 依赖暂时保留为休眠研究实现，当前 UI 不调用支付入口，不作为交付可用功能。后续可审计删除以缩小包体，但删除需重新 CI。
+
 ## 目标与范围
 
 为麦当当 iOS App 增加可选的麦当劳官方账号原生登录和 App 内付款能力，同时保留原有 MCP 点餐、二维码和官方 App 跳转。不要破坏原有 MCP Token 登录与下单流程。
@@ -15,9 +24,9 @@
 - `McdNativePayClient.swift`：只允许固定官方接口与固定钱包域名。支持余额、从订单详情解析缺失的 `payId`、钱包消费、支付宝/微信预下单、持久化支付日志、只读对账。
 - `McDApp/McdNativePayBridge.swift`：`@MainActor` 状态桥。首次激活、Keychain 载入、短信登录、刷新、余额、钱包、支付宝 SDK 回调、超时/未知结果保护。
 - `McDApp/McdNativeAccountView.swift`：设置中的「官方账号与支付」页面：激活、手机号、验证码、验证登录、余额。
-- `McDApp/McdAlipayBridge.swift`：官方 AlipaySDK 15.8.42 的薄桥接；设置活动窗口 `targetWindow`，处理 `yanyuanmcd` 支付回跳。
-- `McDApp/PayWebView.swift`：付款页先展示二维码和官方 App 按钮；已登录时显示麦钱包余额和支付宝实验按钮及状态。
-- `McDApp/ContentView.swift`：原生下单/再去支付先展示 App 内付款页，不再强制自动跳官方 App；用户仍可在付款页显式选择官方 App。
+- `McDApp/McdAlipayBridge.swift`：休眠的官方 AlipaySDK 15.8.42 薄桥接，保留 `targetWindow` 与 `yanyuanmcd` 回跳修复；1.0.5 付款页无入口调用。
+- `McDApp/PayWebView.swift`：1.0.5 已恢复上游原版，只提供官方 App 跳转和二维码回退。
+- `McDApp/ContentView.swift`：1.0.5 恢复创建订单/去支付优先自动跳官方 App、失败才回退二维码的原逻辑。
 - `.github/workflows/build.yml`、`paykit-tests.yml`：macOS 真机 SDK 构建后对主 App 与内嵌 Alipay framework 做 ad-hoc 签名并严格校验；功能分支上传重签用 IPA。
 
 ## 凭据与 Keychain
@@ -47,6 +56,8 @@
 10. Python 使用旧会话调用 `POST /bff/passport/login/session/refresh` 返回 HTTP 200 / success，字段为 sid/refreshToken；Swift 解析/异常单测已通过。完整 App 内刷新尚待新会话到期或专门测试。
 
 ## 未完成 / 已知限制
+
+- **1.0.5 不提供 App 内支付。** 下面有关 App 内支付宝/微信/麦钱包的描述是 1.0.5 之前的真机实验记录，保留供接手者理解为何撤下；不要把休眠代码重新暴露给用户而不重新验收。
 
 - **没有完成任何真实扣款。** 钱包余额为 0，用户没有充值或确认实际支付。
 - **App 内支付宝被商户绑定拦截。** 麦当劳的 app_id 只允许官方客户端发起；第三方 Bundle ID、签名、Scheme 不匹配。没有合法/稳定的绕过方法，不要再走伪造官方 Bundle、Hook 支付宝或改造风控的路线。

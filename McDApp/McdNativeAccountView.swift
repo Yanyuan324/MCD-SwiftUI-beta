@@ -11,7 +11,7 @@ struct McdNativeAccountView: View {
 
     private var accountStateText: String {
         if wallet.configured {
-            return "已登录，可在付款页直接使用 App 内支付"
+            return "已登录"
         }
         if wallet.loginAvailable {
             return "登录组件已就绪，等待手机号验证"
@@ -57,7 +57,7 @@ struct McdNativeAccountView: View {
                             if ok { activationCode = "" }
                         }
                     } label: {
-                        Label("激活官方登录与支付组件", systemImage: "key.fill")
+                        Label("激活官方登录组件", systemImage: "key.fill")
                     }
                     .disabled(activationCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if let activationMessage {
@@ -108,12 +108,12 @@ struct McdNativeAccountView: View {
             }
 
             Section("安全说明") {
-                Text("登录会话与支付参数只保存在本机 Keychain。短信发送与登录不会自动重试；遇到密码、验证码或风控挑战时请按页面提示到官方 App 完成。支付宝付款结果以官方收银台核对为准。")
+                Text("登录会话与官方客户端参数只保存在本机 Keychain。短信发送与登录不会自动重试；遇到密码、验证码或风控挑战时请按页面提示到官方 App 完成。本版本付款仍跳转麦当劳官方 App。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("官方账号与支付")
+        .navigationTitle("官方账号")
         .navigationBarTitleDisplayMode(.inline)
         .task { await wallet.loadConfiguration() }
     }

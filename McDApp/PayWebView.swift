@@ -1,6 +1,5 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
-import McdPayKit
 import UIKit
 
 func qrImage(from text: String) -> UIImage? {
@@ -42,19 +41,12 @@ func orderIdFromPayURL(_ url: URL) -> String {
         .queryItems?.first(where: { $0.name == "orderId" })?.value ?? ""
 }
 
-func payIdFromPayURL(_ url: URL) -> String {
-    URLComponents(url: url, resolvingAgainstBaseURL: false)?
-        .queryItems?.first(where: { $0.name == "payId" })?.value ?? ""
-}
-
 struct PaySheetView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     @Environment(\.openURL) var openURL
-    @StateObject private var nativeWallet = McdNativeWalletBridge.shared
     let url: URL
     @State private var notice: String?
-    @State private var showProvisioning = false
 
     var jumpURL: URL {
         if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -68,14 +60,14 @@ struct PaySheetView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 14) {
+            VStack(spacing: 20) {
                 Text("扫码付款").font(.title2.bold())
                 if let img = qrImage(from: jumpURL.absoluteString) {
                     Image(uiImage: img)
                         .interpolation(.none)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 205, height: 205)
+                        .frame(width: 260, height: 260)
                         .padding(16)
                         .background(Design.card)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -85,57 +77,6 @@ struct PaySheetView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
-                if nativeWallet.configured {
-                    Button {
-                        let orderId = orderIdFromPayURL(url)
-                        let payId = payIdFromPayURL(url)
-                        Task { await nativeWallet.pay(orderId: orderId, payId: payId) }
-                    } label: {
-                        if nativeWallet.isPaying {
-                            ProgressView()
-                        } else {
-                            if let cents = nativeWallet.walletBalanceCents {
-                                Text("麦钱包余额支付（\(String(format: "¥%.2f", Double(cents) / 100.0))）")
-                            } else {
-                                Text("App 内用麦钱包支付")
-                            }
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .foregroundStyle(.white)
-                    .controlSize(.large)
-                    .disabled(nativeWallet.isPaying || nativeWallet.isReconcilingExternal)
-                    Button {
-                        let orderId = orderIdFromPayURL(url)
-                        let payId = payIdFromPayURL(url)
-                        Task { await nativeWallet.payWithAlipay(orderId: orderId, payId: payId) }
-                    } label: {
-                        if nativeWallet.isPaying {
-                            ProgressView()
-                        } else {
-                            Text("App 内用支付宝付款")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.0, green: 0.67, blue: 0.96))
-                    .foregroundStyle(.white)
-                    .controlSize(.large)
-                    .disabled(nativeWallet.isPaying || nativeWallet.isReconcilingExternal)
-                    if let status = nativeWallet.statusText {
-                        Text(status)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal)
-                    }
-                }
-                Button(nativeWallet.configured ? "管理本机支付配置" : "导入本机支付配置") {
-                    showProvisioning = true
-                }
-                .font(.footnote)
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
                 Button("打开麦当劳 App 付款") {
                     openMcdCashier(orderId: orderIdFromPayURL(url), onOpened: { store.markPayJump() }) { openURL(jumpURL) }
                 }
@@ -170,16 +111,8 @@ struct PaySheetView: View {
                     Button("关闭") { dismiss() }
                 }
             }
-            .task {
-                await nativeWallet.loadConfiguration()
-                if nativeWallet.configured { await nativeWallet.refreshWalletBalance() }
-            }
-            .onChange(of: nativeWallet.refreshToken) { _, _ in
-                store.loadOrders()
-            }
-            .sheet(isPresented: $showProvisioning) {
-                McdNativePayProvisioningView(wallet: nativeWallet)
-            }
         }
     }
 }
+
+
