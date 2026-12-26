@@ -280,7 +280,7 @@ struct OrderTagView: View {
         Text(order.tagText)
             .font(.caption2).bold()
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(order.isDelivery ? Color.red : Color.yellow)
+            .background(order.isDelivery ? Color.red : Design.brandYellow)
             .foregroundStyle(order.isDelivery ? .white : .black)
             .clipShape(Capsule())
     }
@@ -311,6 +311,7 @@ struct ProductImageView: View {
 struct OrdersView: View {
     @EnvironmentObject var store: AppStore
     @State private var categoryFilter: String?
+    @State private var reorderCandidate: OrderInfo?
 
     var orders: [OrderInfo] {
         let all = store.orders.map(parseOrder)
@@ -330,12 +331,12 @@ struct OrdersView: View {
                                 Text(name)
                                     .font(.subheadline)
                                     .padding(.horizontal, 14).padding(.vertical, 7)
-                                    .background(categoryFilter == name ? Color.yellow : Color.white)
+                                    .background(categoryFilter == name ? Design.brandYellow : Design.card)
                                     .foregroundStyle(.primary)
                                     .clipShape(RoundedRectangle(cornerRadius: 8))
                                     .overlay {
                                         RoundedRectangle(cornerRadius: 8)
-                                            .stroke(categoryFilter == name ? Color.yellow : Color.gray.opacity(0.35))
+                                            .stroke(categoryFilter == name ? Design.brandYellow : Color.gray.opacity(0.35))
                                     }
                             }
                             .buttonStyle(.plain)
@@ -358,7 +359,7 @@ struct OrdersView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                Text("官方限制只能获取最近十单，更早的靠本地记录慢慢攒")
+                Text("官方限制只能获取最近十单，更早的是本地快照，靠本地记录慢慢攒")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
@@ -366,13 +367,25 @@ struct OrdersView: View {
             }
             .padding(.vertical, 12)
         }
-        .background(Color.gray.opacity(0.08))
+        .background(Design.pageBackground)
         .navigationTitle("我的订单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button("刷新") { store.loadOrders() }
         }
         .sheet(item: $store.payRequest) { req in PaySheetView(url: req.url) }
+        .alert("再来一单？", isPresented: Binding(
+            get: { reorderCandidate != nil },
+            set: { if !$0 { reorderCandidate = nil } }
+        )) {
+            Button("取消", role: .cancel) { reorderCandidate = nil }
+            Button("加入购物车") {
+                if let candidate = reorderCandidate { store.reorder(candidate) }
+                reorderCandidate = nil
+            }
+        } message: {
+            Text("会切到「\(reorderCandidate?.storeName ?? "")」，并用这单的餐品替换当前购物车。规格按默认，价格以当前菜单为准。")
+        }
         .onAppear { if !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.busy { store.loadOrders() } }
     }
 
@@ -432,7 +445,7 @@ struct OrdersView: View {
                         .foregroundStyle(.black)
                         .clipShape(Capsule())
                 }
-                Button("再来一单") { store.reorder(order) }
+                Button("再来一单") { reorderCandidate = order }
                     .buttonStyle(.borderedProminent)
                     .tint(.yellow)
                     .foregroundStyle(.black)
@@ -440,8 +453,8 @@ struct OrdersView: View {
             }
         }
         .padding(16)
-        .background(Color.white)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .background(Design.card)
+        .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius))
         .padding(.horizontal, 12)
     }
 }
@@ -452,6 +465,7 @@ struct OrderDetailView: View {
     @State private var detail: JSONValue?
     @State private var loading = false
     @State private var showCancelConfirm = false
+    @State private var showReorderConfirm = false
     @AppStorage("hideMascot") private var hideMascot = false
     @Environment(\.dismiss) var dismiss
 
@@ -633,8 +647,8 @@ struct OrderDetailView: View {
                     }
                 }
                 .padding(16)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .background(Design.card)
+                .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius))
                 .padding(.horizontal, 12)
 
                 VStack(alignment: .leading, spacing: 12) {
@@ -650,8 +664,8 @@ struct OrderDetailView: View {
                     if loading { ProgressView() }
                 }
                 .padding(16)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .background(Design.card)
+                .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius))
                 .padding(.horizontal, 12)
 
             }
@@ -681,7 +695,7 @@ struct OrderDetailView: View {
                 }
             }
         }
-        .background(Color.gray.opacity(0.08))
+        .background(Design.pageBackground)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) {
             HStack {
@@ -696,7 +710,7 @@ struct OrderDetailView: View {
                         .foregroundStyle(.black)
                         .clipShape(Capsule())
                 } else {
-                    Button("再来一单") { store.reorder(order) }
+                    Button("再来一单") { showReorderConfirm = true }
                         .buttonStyle(.borderedProminent)
                         .tint(.yellow)
                         .foregroundStyle(.black)
@@ -708,6 +722,12 @@ struct OrderDetailView: View {
             .background(.bar)
         }
         .sheet(item: $store.payRequest) { req in PaySheetView(url: req.url) }
+        .alert("再来一单？", isPresented: $showReorderConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("加入购物车") { store.reorder(order) }
+        } message: {
+            Text("会切到「\(order.storeName)」，并用这单的餐品替换当前购物车。规格按默认，价格以当前菜单为准。")
+        }
         .confirmationDialog("选择取消原因", isPresented: $showCancelConfirm, titleVisibility: .visible) {
             ForEach([(1, "不想买了"), (2, "选错餐品"), (3, "选错餐厅"),
                      (4, "等太久了"), (5, "价格不合适"), (-1, "其他原因")], id: \.0) { code, label in
