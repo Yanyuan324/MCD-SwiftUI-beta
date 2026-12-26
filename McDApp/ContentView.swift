@@ -112,6 +112,7 @@ final class AppStore: ObservableObject {
     @Published var addresses: [DeliveryAddress] = []
     @Published var selectedAddress: DeliveryAddress?
     var pickupStore: Store?
+    @Published var currentLocation: CLLocation?
 
     let client = MCPClient()
 
@@ -188,6 +189,7 @@ final class AppStore: ObservableObject {
     }
 
     func searchNearby(location: CLLocation, autoSelect: Bool) async -> Bool {
+        currentLocation = location
         busy = true
         errorText = nil
         defer { busy = false }
@@ -256,7 +258,9 @@ final class AppStore: ObservableObject {
                     found.append(DeliveryAddress(
                         id: id, fullAddress: full,
                         contactName: item.str(["contactName", "name", "receiverName"]),
-                        phone: item.str(["phone", "mobile", "contactPhone"])))
+                        phone: item.str(["phone", "mobile", "contactPhone"]),
+                        latitude: item.field(["latitude", "lat", "addressLatitude", "poiLatitude", "y"])?.number,
+                        longitude: item.field(["longitude", "lng", "lon", "addressLongitude", "poiLongitude", "x"])?.number))
                 }
             }
             addresses = found
