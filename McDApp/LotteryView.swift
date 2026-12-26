@@ -277,12 +277,16 @@ struct LotteryView: View {
                     Button {
                         draw()
                     } label: {
-                        HStack {
-                            Spacer()
-                            if drawing && !drawingTen { ProgressView() }
-                            Text(drawing && !drawingTen ? "抽奖中…" : "抽一次").bold()
-                            Spacer()
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .frame(width: 18, height: 18)
+                                .opacity(drawing && !drawingTen ? 1 : 0)
+                            Text(drawing && !drawingTen ? "抽奖中…" : "抽一次")
+                                .bold()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
+                        .frame(maxWidth: .infinity, minHeight: 28)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Design.brandYellow)
@@ -291,12 +295,17 @@ struct LotteryView: View {
                     Button {
                         drawTen()
                     } label: {
-                        HStack {
-                            Spacer()
-                            if drawing && drawingTen { ProgressView() }
-                            Text(drawing && drawingTen ? "十连抽 \(drawProgress)/10" : "十连抽").bold()
-                            Spacer()
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .frame(width: 18, height: 18)
+                                .opacity(drawing && drawingTen ? 1 : 0)
+                            Text(drawing && drawingTen ? "十连抽 \(drawProgress)/10" : "十连抽")
+                                .bold()
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
+                        .frame(maxWidth: .infinity, minHeight: 28)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
@@ -304,8 +313,6 @@ struct LotteryView: View {
                     .controlSize(.large)
                 }
                 .disabled(drawing || loading || eligible == false)
-                .animation(.easeInOut(duration: 0.2), value: drawing)
-                .animation(.easeInOut(duration: 0.2), value: drawProgress)
             }
             if !pool.isEmpty {
                 Section("奖池") {
