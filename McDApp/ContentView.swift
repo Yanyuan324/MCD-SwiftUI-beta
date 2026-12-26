@@ -1448,6 +1448,25 @@ struct MealDetailView: View {
         return result
     }
     func choices(_ round: JSONValue) -> [JSONValue] { Self.choices(round) }
+    func choiceImage(_ choice: JSONValue) -> String {
+        let direct = normalizeImageURL(choice.str([
+            "image", "imageUrl", "imageURL", "productImage", "productImageUrl",
+            "mealImage", "mealImageUrl", "mainImage", "mainImageUrl",
+            "pic", "picUrl", "picURL", "picture", "pictureUrl",
+            "img", "imgUrl", "imgURL", "photo", "photoUrl",
+            "thumbnail", "thumbnailUrl", "icon", "iconUrl", "cover", "coverUrl"
+        ]))
+        if !direct.isEmpty { return direct }
+        let nested = findImageURL(choice)
+        if !nested.isEmpty { return nested }
+        let code = choice.str(["code", "productCode", "mealCode", "itemCode"])
+        let cached = cachedMealImage(code: code)
+        if !cached.isEmpty { return cached }
+        if let meal = store.meals.first(where: { $0.code == code }), !meal.image.isEmpty {
+            return normalizeImageURL(meal.image)
+        }
+        return ""
+    }
     func diff(_ choice: JSONValue) -> Double {
         if let n = choice.field(["diffPrice"])?.number { return n }
         let s = choice.str(["diffPrice"])
@@ -1493,7 +1512,8 @@ struct MealDetailView: View {
                     Section(round.str(["name", "title", "roundName"]).isEmpty ? "选一项" : round.str(["name", "title", "roundName"])) {
                         ForEach(Array(choices(round).enumerated()), id: \.offset) { ci, choice in
                             Button { picks[ri] = ci } label: {
-                                HStack {
+                                HStack(spacing: 12) {
+                                    ProductImageView(image: choiceImage(choice), size: 44)
                                     Text(choice.str(["name", "productName"])).foregroundStyle(.primary)
                                     Spacer()
                                     let d = diff(choice)
