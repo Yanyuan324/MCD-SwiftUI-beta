@@ -213,11 +213,18 @@ struct StoreCoupon: Identifiable {
     var tradeDateTime: String = ""
     // 同一 couponId 的每一张券码都要留着，绑定算价时挑一张还没用过的
     var couponCodes: [String] = []
+    var image: String = ""
+    var discountOverride: String = ""
+    // query-store-coupons 不返回订单立减券，这类券从 query-my-coupons 合并进来
+    var isOrderCoupon: Bool = false
+    var canUseInStore: Bool = true
+    var canUseDelivery: Bool = true
 
     var expireText: String {
         CouponFieldSupport.datesInText(tradeDateTime).last ?? ""
     }
     var discountText: String {
+        if !discountOverride.isEmpty { return discountOverride }
         if let r = title.range(of: #"[0-9]+(?:\.[0-9]+)?折"#, options: .regularExpression) {
             return String(title[r])
         }
@@ -234,9 +241,10 @@ struct StoreCoupon: Identifiable {
     var asMyCoupon: MyCoupon { asMyCoupon(code: couponCodes.first ?? "") }
     func asMyCoupon(code: String) -> MyCoupon {
         MyCoupon(id: id, name: title, desc: productNames.joined(separator: "、"),
-                 usableTime: tradeDateTime, expireTime: expireText, image: "",
+                 usableTime: tradeDateTime, expireTime: expireText, image: image,
                  statusText: "", productCodes: productCodes, productNames: productNames,
-                 couponId: id, couponCode: code)
+                 canUseInStore: canUseInStore, canUseDelivery: canUseDelivery,
+                 couponId: id, couponCode: code, isOrderCoupon: isOrderCoupon)
     }
 }
 
@@ -1067,19 +1075,39 @@ final class AppStore: ObservableObject {
         if storeCouponsLoadedKey != key { storeCoupons = [] }
         storeCouponsLoadingKey = key
         let args = toolArgs()
+        let delivery = isDelivery
+        let effectiveDate = reservationDate ?? Date()
+        let hasReservation = reservationDate != nil
         Task {
             defer { if storeCouponsLoadingKey == key { storeCouponsLoadingKey = nil } }
+            var merged: [StoreCoupon] = []
+            var loadedAny = false
             do {
                 let r = try await client.callTool(token: token, name: "query-store-coupons", arguments: args)
                 guard storeCouponsKey == key else { return }
-                storeCoupons = Self.parseStoreCoupons(r)
-                storeCouponsLoadedKey = key
-                prefetchExactMealImages(storeCoupons.flatMap { coupon in
-                    coupon.productCodes.map { (code: $0, name: coupon.productNames.first ?? "") }
-                })
+                merged = Self.parseStoreCoupons(r)
+                loadedAny = true
             } catch {
-                // 浮窗提醒而已，查不到就不显示
+                // 门店券查不到时仍继续查订单立减券
             }
+            do {
+                // 实测 query-store-coupons 只给品项券，下单立减/满减等订单券不在里面，
+                // 必须再查我的优惠券，把当前渠道可用的订单券合并进来，浮窗张数才对得上
+                let r = try await client.callTool(token: token, name: "query-my-coupons", arguments: [:])
+                guard storeCouponsKey == key else { return }
+                merged = Self.parseOrderCoupons(r, into: merged, isDelivery: delivery,
+                                                effectiveDate: effectiveDate,
+                                                hasReservation: hasReservation)
+                loadedAny = true
+            } catch {
+                // 订单券查不到时保留已查到的门店券
+            }
+            guard storeCouponsKey == key, loadedAny else { return }
+            storeCoupons = merged
+            storeCouponsLoadedKey = key
+            prefetchExactMealImages(storeCoupons.flatMap { coupon in
+                coupon.productCodes.map { (code: $0, name: coupon.productNames.first ?? "") }
+            })
         }
     }
 
@@ -1117,7 +1145,10 @@ final class AppStore: ObservableObject {
                     out.append(StoreCoupon(id: id, title: title, count: 1,
                                            productCodes: codes, productNames: names,
                                            tradeDateTime: item.str(["tradeDateTime"]),
-                                           couponCodes: couponCode.isEmpty ? [] : [couponCode]))
+                                           couponCodes: couponCode.isEmpty ? [] : [couponCode],
+                                           isOrderCoupon: codes.isEmpty && names.isEmpty
+                                               && (title.contains("立减") || title.contains("满")
+                                                   || title.contains("优惠券"))))
                 }
             }
             if !out.isEmpty { break }
@@ -1125,7 +1156,91 @@ final class AppStore: ObservableObject {
         return out
     }
 
+    // 把 query-my-coupons 里的订单立减券（couponPromotionType=2 / promotionChildrenType=31）
+    // 合并进门店券列表：只收当前渠道、当前时间（或预约时间）可用的，券码与门店券去重。
+    static func parseOrderCoupons(_ r: JSONValue, into existing: [StoreCoupon],
+                                  isDelivery: Bool, effectiveDate: Date,
+                                  hasReservation: Bool) -> [StoreCoupon] {
+        var out = existing
+        var indexByID: [String: Int] = [:]
+        for (i, coupon) in out.enumerated() where coupon.isOrderCoupon {
+            indexByID[coupon.id] = i
+        }
+        var seenCodes = Set(out.flatMap { $0.couponCodes })
+        let direct = r.dict["data"]?.dict["coupons"]?.list ?? []
+        let arrays = direct.isEmpty
+            ? findArrays(r).filter { arr in
+                arr.contains(where: {
+                    $0.field(["couponPromotionType"])?.number == 2
+                        || $0.field(["promotionChildrenType"])?.number == 31
+                })
+            }
+            : [direct]
+        for arr in arrays {
+            for item in arr {
+                let title = item.str(["title", "couponName", "name"])
+                guard !title.isEmpty else { continue }
+                let promotionType = item.field(["couponPromotionType"])?.number ?? 0
+                let childrenType = item.field(["promotionChildrenType"])?.number ?? 0
+                let tagText = (item.field(["tags"])?.list ?? [])
+                    .map { $0.str(["value", "label", "name"]) }.joined(separator: " ")
+                guard promotionType == 2 || childrenType == 31
+                        || tagText.contains("order coupon") || tagText.contains("订单券") else { continue }
+                let channels = CouponFieldSupport.channels(item)
+                guard isDelivery ? channels.delivery : channels.inStore else { continue }
+                guard CouponFieldSupport.availability(item, now: effectiveDate).available else { continue }
+                if hasReservation,
+                   let support = item.field(["supportReservation"]),
+                   support.number == 0 || support.text == "否" || support.text.lowercased() == "false" {
+                    continue
+                }
+                let couponCode = item.str(["couponCode", "code", "serialNo"])
+                if !couponCode.isEmpty {
+                    guard !seenCodes.contains(couponCode) else { continue }
+                    seenCodes.insert(couponCode)
+                }
+                let couponID = item.str(["couponId", "id", "userCouponId"])
+                let id = couponID.isEmpty
+                    ? "order|\(title)|\(channels.inStore)|\(channels.delivery)"
+                    : couponID
+                if let i = indexByID[id] {
+                    out[i].count += 1
+                    if !couponCode.isEmpty && !out[i].couponCodes.contains(couponCode) {
+                        out[i].couponCodes.append(couponCode)
+                    }
+                    continue
+                }
+                let discount = item.dict["discountInfo"] ?? .null
+                let discountDesc = discount.str(["discountDesc"])
+                let discountValue = discount.str(["discountValue"])
+                let discountText = discountValue.isEmpty
+                    ? ""
+                    : (discountDesc.contains("立减") ? "立减¥\(discountValue)" : "¥\(discountValue)")
+                let times = CouponFieldSupport.times(item)
+                let image = item.str(["imageUrl", "image", "imageURL", "imgUrl", "bigImage",
+                                      "couponImage", "couponImageUrl"])
+                indexByID[id] = out.count
+                out.append(StoreCoupon(
+                    id: id, title: title, count: 1,
+                    tradeDateTime: times.usable.isEmpty ? times.expire : times.usable,
+                    couponCodes: couponCode.isEmpty ? [] : [couponCode],
+                    image: image.isEmpty ? findImageURL(item) : image,
+                    discountOverride: discountText,
+                    isOrderCoupon: true,
+                    canUseInStore: channels.inStore,
+                    canUseDelivery: channels.delivery))
+            }
+            if !direct.isEmpty { break }
+        }
+        return out
+    }
+
     func useStoreCoupon(_ coupon: StoreCoupon) async {
+        // 订单立减券不绑商品：点它只提示/刷新真实算价，靠服务端结算时自动立减
+        if coupon.isOrderCoupon {
+            await addCouponProduct(coupon.asMyCoupon)
+            return
+        }
         // 同组多张券挑一张还没绑进购物车的券码，避免同一张券重复绑定
         guard let code = coupon.couponCodes.first(where: { !cartBoundCouponCodes.contains($0) }) else {
             autoClaimText = coupon.couponCodes.isEmpty
@@ -3572,11 +3687,13 @@ struct StoreCouponFloatingView: View {
 
     var totalCount: Int { store.storeCoupons.reduce(0) { $0 + $1.count } }
     var featured: StoreCoupon? {
-        store.storeCoupons.first(where: { store.mealForCoupon($0.asMyCoupon) != nil })
+        store.storeCoupons.first(where: { !$0.isOrderCoupon && store.mealForCoupon($0.asMyCoupon) != nil })
+            ?? store.storeCoupons.first(where: { !$0.isOrderCoupon })
             ?? store.storeCoupons.first
     }
 
     func image(for coupon: StoreCoupon) -> String {
+        if !coupon.image.isEmpty { return coupon.image }
         if let meal = store.mealForCoupon(coupon.asMyCoupon), !meal.image.isEmpty {
             return meal.image
         }
@@ -3599,7 +3716,7 @@ struct StoreCouponFloatingView: View {
                 .background(Design.brandYellow, in: Circle())
         }
         .buttonStyle(PressScaleButtonStyle())
-        .accessibilityLabel("加购物车：\(coupon.title)")
+        .accessibilityLabel(coupon.isOrderCoupon ? "使用券：\(coupon.title)" : "加购物车：\(coupon.title)")
     }
 
     @ViewBuilder
@@ -3617,7 +3734,7 @@ struct StoreCouponFloatingView: View {
                             .font(.subheadline.bold())
                             .foregroundStyle(.red)
                     }
-                    if let price = store.mealForCoupon(coupon.asMyCoupon)?.price {
+                    if !coupon.isOrderCoupon, let price = store.mealForCoupon(coupon.asMyCoupon)?.price {
                         Text(formatPrice(price))
                             .font(.caption)
                             .foregroundStyle(.secondary)
