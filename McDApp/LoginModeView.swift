@@ -14,21 +14,21 @@ enum LoginMode {
     static let walletKey = "loginModeCloudWallet"
 
     static func enabled(_ key: String) -> Bool {
-        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+        UserDefaults.standard.object(forKey: key) as? Bool ?? false
     }
 }
 
 struct LoginModeView: View {
     @EnvironmentObject var store: AppStore
     @ObservedObject var wallet = McdNativeWalletBridge.shared
-    @AppStorage(LoginMode.ordersKey) private var cloudOrders = true
-    @AppStorage(LoginMode.profileKey) private var cloudProfile = true
-    @AppStorage(LoginMode.addressesKey) private var cloudAddresses = true
-    @AppStorage(LoginMode.menuKey) private var cloudMenu = true
-    @AppStorage(LoginMode.couponsKey) private var cloudCoupons = true
-    @AppStorage(LoginMode.badgesKey) private var cloudBadges = true
-    @AppStorage(LoginMode.favoritesKey) private var cloudFavorites = true
-    @AppStorage(LoginMode.walletKey) private var cloudWallet = true
+    @AppStorage(LoginMode.ordersKey) private var cloudOrders = false
+    @AppStorage(LoginMode.profileKey) private var cloudProfile = false
+    @AppStorage(LoginMode.addressesKey) private var cloudAddresses = false
+    @AppStorage(LoginMode.menuKey) private var cloudMenu = false
+    @AppStorage(LoginMode.couponsKey) private var cloudCoupons = false
+    @AppStorage(LoginMode.badgesKey) private var cloudBadges = false
+    @AppStorage(LoginMode.favoritesKey) private var cloudFavorites = false
+    @AppStorage(LoginMode.walletKey) private var cloudWallet = false
     @State private var refreshing = false
 
     var body: some View {
@@ -66,7 +66,7 @@ struct LoginModeView: View {
             } header: {
                 Text("读取登录数据")
             } footer: {
-                Text("开关决定要不要读登录后的数据来显示。关掉就走原来的 MCP 和本地数据，页面布局不变。云端订单能看到最近一年的订单，不再只限最近十单；菜单补全用官方菜单补 MCP 里没有的餐品和图片。")
+                Text("登录模式还在测试中，开关默认关闭，不影响原来的 MCP 模式。想试哪项就打开哪项；关掉就走原来的 MCP 和本地数据，页面布局不变。云端订单能看到最近一年的订单，不再只限最近十单；菜单补全用官方菜单补 MCP 里没有的餐品和图片。")
             }
 
             if wallet.configured {
