@@ -118,6 +118,12 @@ final class AppStore: ObservableObject {
     @Published var account: JSONValue?
     @Published var orders: [JSONValue] = []
     @Published var mallOrders: [JSONValue] = []
+    @Published var loadingMoreOrders = false
+    @Published var ordersHasMore = true
+    @Published var mallOrdersHasMore = true
+    var orderPage = 1
+    var mallLastId = ""
+
     @Published var selectedTab = 0
     @Published var showSettings = false
     @Published var isDelivery = false
@@ -687,42 +693,80 @@ final class AppStore: ObservableObject {
         loadMine()
     }
 
+    func fetchOrderPage(_ page: Int) async throws -> [JSONValue] {
+        let o = try await client.callTool(token: token, name: "order-list",
+            arguments: ["pageNum": .number(Double(page)), "pageSize": .number(10)])
+        return findArrays(o).max(by: { $0.count < $1.count }) ?? []
+    }
+
     func loadMine() {
         run {
             let c = try await self.client.callTool(token: self.token, name: "query-my-coupons", arguments: [:])
             self.coupons = findArrays(c).max(by: { $0.count < $1.count }) ?? []
             self.account = try await self.client.callTool(token: self.token, name: "query-my-account", arguments: [:])
-            let o = try await self.client.callTool(token: self.token, name: "order-list", arguments: [:])
-            self.orders = findArrays(o).max(by: { $0.count < $1.count }) ?? []
-            await self.loadMallOrders()
+            self.orderPage = 1
+            self.orders = try await self.fetchOrderPage(1)
+            self.ordersHasMore = self.orders.count >= 10
+            self.mallLastId = ""
+            self.mallOrders = []
+            self.mallOrdersHasMore = true
+            await self.loadMallOrderPage()
         }
     }
 
-
-    func loadMallOrders() async {
-        var all: [JSONValue] = []
-        var seen = Set<String>()
-        var lastId = ""
-        for _ in 0..<5 {
-            var args: [String: JSONValue] = ["size": .number(10)]
-            if !lastId.isEmpty { args["lastId"] = .string(lastId) }
-            guard let r = try? await client.callTool(token: token, name: "mall-order-list", arguments: args) else { break }
-            let items = extractMallOrderItems(r)
-            if items.isEmpty { break }
-            var added = 0
-            for item in items {
-                let oid = parseMallOrder(item).orderId
-                if !oid.isEmpty && seen.contains(oid) { continue }
-                if !oid.isEmpty { seen.insert(oid) }
-                all.append(item)
-                added += 1
-            }
-            if items.count < 10 || added == 0 { break }
-            let next = parseMallOrder(items[items.count - 1]).orderId
-            if next.isEmpty || next == lastId { break }
-            lastId = next
+    func loadMallOrderPage() async {
+        guard mallOrdersHasMore else { return }
+        var args: [String: JSONValue] = ["size": .number(10)]
+        if !mallLastId.isEmpty { args["lastId"] = .string(mallLastId) }
+        guard let r = try? await client.callTool(token: token, name: "mall-order-list", arguments: args) else {
+            mallOrdersHasMore = false
+            return
         }
-        if !all.isEmpty || mallOrders.isEmpty { mallOrders = all }
+        let items = extractMallOrderItems(r)
+        let seen = Set(mallOrders.map { parseMallOrder($0).orderId }.filter { !$0.isEmpty })
+        let fresh = items.filter { item in
+            let oid = parseMallOrder(item).orderId
+            return oid.isEmpty || !seen.contains(oid)
+        }
+        mallOrders += fresh
+        if items.count < 10 || fresh.isEmpty {
+            mallOrdersHasMore = false
+        } else {
+            let next = parseMallOrder(items[items.count - 1]).orderId
+            if next.isEmpty || next == mallLastId {
+                mallOrdersHasMore = false
+            } else {
+                mallLastId = next
+            }
+        }
+    }
+
+    func loadMoreOrders() {
+        guard !loadingMoreOrders, ordersHasMore || mallOrdersHasMore else { return }
+        loadingMoreOrders = true
+        Task {
+            defer { loadingMoreOrders = false }
+            if ordersHasMore {
+                do {
+                    let next = try await fetchOrderPage(orderPage + 1)
+                    let seen = Set(orders.map { parseOrder($0).orderId }.filter { !$0.isEmpty })
+                    let fresh = next.filter { item in
+                        let oid = parseOrder(item).orderId
+                        return oid.isEmpty || !seen.contains(oid)
+                    }
+                    if fresh.isEmpty || next.count < 10 {
+                        ordersHasMore = false
+                    }
+                    if !fresh.isEmpty {
+                        orderPage += 1
+                        orders += fresh
+                    }
+                } catch {
+                    ordersHasMore = false
+                }
+            }
+            await loadMallOrderPage()
+        }
     }
 
     static func summarize(_ v: JSONValue) -> String {
@@ -1685,6 +1729,62 @@ struct SettingsView: View {
     @State private var showToken = true
     @AppStorage("hideMascot") private var hideMascot = false
     @State private var qqHint: String?
+    @AppStorage("defaultSigner") private var defaultSigner = ""
+    @State private var pendingIPA: String?
+    @State private var pendingVersion = ""
+    @State private var showSignerChoice = false
+
+    struct Signer: Identifiable {
+        let id: String
+        let name: String
+        let scheme: String
+        func url(ipa: String) -> URL? {
+            let enc = ipa.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? ipa
+            switch id {
+            case "lcsign": return URL(string: "loadcontroller://import?url=\(enc)&name=McDApp-unsigned.ipa")
+            case "altstore": return URL(string: "altstore://install?url=\(enc)")
+            default: return URL(string: "sidestore://install?url=\(enc)")
+            }
+        }
+        var installed: Bool {
+            guard let u = URL(string: "\(scheme)://") else { return false }
+            return UIApplication.shared.canOpenURL(u)
+        }
+    }
+    var signers: [Signer] {
+        [Signer(id: "lcsign", name: "LCsign", scheme: "loadcontroller"),
+         Signer(id: "altstore", name: "AltStore", scheme: "altstore"),
+         Signer(id: "sidestore", name: "SideStore", scheme: "sidestore")]
+    }
+    var installedSigners: [Signer] { signers.filter { $0.installed } }
+
+    func openSigner(_ signer: Signer, ipa: String, version: String) {
+        defaultSigner = signer.id
+        guard let url = signer.url(ipa: ipa) else { return }
+        UIApplication.shared.open(url) { ok in
+            if !ok {
+                Task { await downloadAndShare(ipa: ipa, version: version) }
+            } else {
+                updateText = "已打开 \(signer.name) 导入新版 \(version)"
+            }
+        }
+    }
+
+    func downloadAndShare(ipa: String, version: String) async {
+        do {
+            updateText = "发现新版 \(version)，正在下载…"
+            let (tmp, _) = try await URLSession.shared.download(from: URL(string: ipa)!)
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("McDApp-\(version).ipa")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tmp, to: dest)
+            updateText = "新版 \(version) 已下载，选个签名软件打开"
+            downloadedURL = dest
+            shareURL = dest
+            refreshCache()
+        } catch {
+            updateText = "下载失败：\(error.localizedDescription)"
+        }
+    }
 
     // 亲眼可见的验证：临时目录里更新包还剩多少
     func refreshCache() {
@@ -1720,15 +1820,17 @@ struct SettingsView: View {
                     updateText = "已是最新版（\(currentVersion)）"
                     return
                 }
-                updateText = "发现新版 \(latest)，正在下载…"
-                let (tmp, _) = try await URLSession.shared.download(from: URL(string: ipa)!)
-                let dest = FileManager.default.temporaryDirectory.appendingPathComponent("McDApp-\(latest).ipa")
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.moveItem(at: tmp, to: dest)
-                updateText = "新版 \(latest) 已下载，选个签名软件打开"
-                downloadedURL = dest
-                shareURL = dest
-                refreshCache()
+                let installed = installedSigners
+                if let def = installed.first(where: { $0.id == defaultSigner }) {
+                    openSigner(def, ipa: ipa, version: latest)
+                } else if !installed.isEmpty {
+                    pendingIPA = ipa
+                    pendingVersion = latest
+                    updateText = "发现新版 \(latest)，选个签名软件打开"
+                    showSignerChoice = true
+                } else {
+                    await downloadAndShare(ipa: ipa, version: latest)
+                }
             } catch {
                 updateText = "检查更新失败：\(error.localizedDescription)"
             }
@@ -1773,6 +1875,12 @@ struct SettingsView: View {
                         Text(updateText).font(.caption).foregroundStyle(.secondary)
                     }
                     LabeledContent("更新包缓存", value: cacheText)
+                    Picker("默认签名软件", selection: $defaultSigner) {
+                        Text("未设置").tag("")
+                        ForEach(signers) { signer in
+                            Text(signer.installed ? signer.name : "\(signer.name)（未安装）").tag(signer.id)
+                        }
+                    }
                 }
                 Section {
                     Text("作者：衍远").foregroundStyle(.secondary)
@@ -1802,6 +1910,16 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .confirmationDialog("选个签名软件打开新版", isPresented: $showSignerChoice, titleVisibility: .visible) {
+                ForEach(installedSigners) { signer in
+                    Button(signer.name) {
+                        if let ipa = pendingIPA {
+                            openSigner(signer, ipa: ipa, version: pendingVersion)
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            }
             .onAppear { draft = store.token; refreshCache() }
             .sheet(item: Binding(
                 get: { shareURL.map { ShareItem(url: $0) } },
