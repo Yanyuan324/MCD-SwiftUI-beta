@@ -914,7 +914,7 @@ struct MealDetailView: View {
 
 struct CartView: View {
     @EnvironmentObject var store: AppStore
-    @Environment(\.openURL) var openURL
+    @State private var showPay = false
     var body: some View {
         NavigationStack {
             List {
@@ -965,11 +965,10 @@ struct CartView: View {
                     Button("确认下单") { store.createOrder() }
                         .disabled(store.cartItems.isEmpty)
                 }
-                if let url = store.payURL {
+                if store.payURL != nil {
                     Section("付款") {
-                        Button("微信支付") { openURL(url) }
-                        Button("支付宝支付") { openURL(url) }
-                        Text("麦当劳只返回一个统一支付链接，两个按钮打开的是同一个链接，付款在打开的页面里选微信或支付宝；也可以去麦当劳 App 我的订单里付。")
+                        Button("打开支付页") { showPay = true }
+                        Text("下单后会自动打开支付页，在页面里选微信或支付宝付款；支付页可能会跳转到麦当劳 App，这是支付链接本身的行为。")
                             .font(.caption).foregroundStyle(.secondary)
                         if let expire = store.payExpireText {
                             Text("支付截止：\(expire)").font(.caption).foregroundStyle(.secondary)
@@ -978,6 +977,14 @@ struct CartView: View {
                 }
             }
             .navigationTitle("购物车")
+            .onChange(of: store.payURL) { _, newValue in
+                if newValue != nil { showPay = true }
+            }
+            .sheet(isPresented: $showPay) {
+                if let url = store.payURL {
+                    PaySheetView(url: url)
+                }
+            }
         }
     }
 }
