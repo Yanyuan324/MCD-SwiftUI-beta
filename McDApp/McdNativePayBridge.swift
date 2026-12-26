@@ -418,6 +418,7 @@ final class McdNativeWalletBridge: ObservableObject {
     func loadCloudProfile() async {
         if let profile = await cloudCall({ try await $0.cloudProfile() }) {
             cloudProfile = profile
+            AppLog.log("cloud", "资料读取成功")
         }
     }
 
@@ -443,23 +444,27 @@ final class McdNativeWalletBridge: ObservableObject {
         cloudOrderCursor = page.nextCursor
         cloudOrderHasNext = page.hasNext && !page.nextCursor.isEmpty && page.nextCursor != cursor && !page.orders.isEmpty
         cloudOrderLoaded = true
+        AppLog.log("cloud", "订单读取成功，本页 \(page.orders.count) 单，还有下一页 \(cloudOrderHasNext)")
     }
 
     func loadCloudAddresses() async {
         if let addresses = await cloudCall({ try await $0.cloudAddresses() }) {
             cloudAddresses = addresses
+            AppLog.log("cloud", "地址读取成功，\(addresses.count) 个")
         }
     }
 
     func loadCloudBadges() async {
         if let badges = await cloudCall({ try await $0.cloudBadges() }) {
             cloudBadges = badges
+            AppLog.log("cloud", "徽章读取成功，已点亮 \(badges.activatedCount)/\(badges.totalCount)")
         }
     }
 
     func loadCloudCoupons() async {
         if let coupons = await cloudCall({ try await $0.cloudCoupons() }) {
             cloudCoupons = coupons
+            AppLog.log("cloud", "优惠券读取成功，\(coupons.count) 张")
         }
     }
 
@@ -467,6 +472,7 @@ final class McdNativeWalletBridge: ObservableObject {
         cloudFavorites = []
         if let stores = await cloudCall({ try await $0.cloudFavoriteStores(latitude: latitude, longitude: longitude) }) {
             cloudFavorites = stores
+            AppLog.log("cloud", "收藏餐厅读取成功，\(stores.count) 家")
         }
     }
 
@@ -479,6 +485,7 @@ final class McdNativeWalletBridge: ObservableObject {
             )
         }) {
             cloudMenuCategories = categories
+            AppLog.log("cloud", "菜单补全读取成功，\(categories.count) 个分类")
         }
     }
 
