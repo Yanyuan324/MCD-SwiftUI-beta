@@ -13,6 +13,20 @@ struct TenDrawResult: Identifiable {
     let id: Int
     let win: Bool
     let text: String
+    var image: String = ""
+}
+
+struct DrawRecord: Identifiable, Codable {
+    let id: String
+    let time: Double
+    let win: Bool
+    let text: String
+    let image: String
+    var timeText: String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: time))
+    }
 }
 
 struct LotteryView: View {
@@ -27,6 +41,7 @@ struct LotteryView: View {
     @State private var showTenResults = false
     @State private var resultText: String?
     @State private var errorText: String?
+    @State private var drawRecords: [DrawRecord] = []
 
     private var data: JSONValue {
         guard let info else { return .null }
@@ -76,6 +91,33 @@ struct LotteryView: View {
         }.filter { !$0.name.isEmpty }
     }
 
+    func loadRecords() {
+        if let data = UserDefaults.standard.data(forKey: "lotteryDrawRecords"),
+           let list = try? JSONDecoder().decode([DrawRecord].self, from: data) {
+            drawRecords = list
+        }
+        if myPrizes.isEmpty,
+           let data = UserDefaults.standard.data(forKey: "lotteryMyPrizes"),
+           let list = try? JSONDecoder().decode([DrawRecord].self, from: data) {
+            myPrizes = list.map { LotteryPrize(id: $0.id, name: $0.text, image: $0.image, typeText: "", timeText: $0.timeText, statusText: "") }
+        }
+    }
+
+    func saveRecord(win: Bool, text: String, image: String) {
+        let record = DrawRecord(id: UUID().uuidString, time: Date().timeIntervalSince1970, win: win, text: text, image: image)
+        drawRecords = Array(([record] + drawRecords).prefix(200))
+        if let data = try? JSONEncoder().encode(drawRecords) {
+            UserDefaults.standard.set(data, forKey: "lotteryDrawRecords")
+        }
+    }
+
+    func saveMyPrizes() {
+        let list = myPrizes.map { DrawRecord(id: $0.id, time: Date().timeIntervalSince1970, win: true, text: $0.name, image: $0.image) }
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: "lotteryMyPrizes")
+        }
+    }
+
     func load() {
         guard !loading else { return }
         loading = true
@@ -87,6 +129,7 @@ struct LotteryView: View {
                                                         arguments: ["pageNum": .number(1), "pageSize": .number(50)])
                 let d = r.dict["data"] ?? r
                 myPrizes = parsePrizes(d.dict["prizes"]?.list ?? [])
+                saveMyPrizes()
             } catch {
                 errorText = error.localizedDescription
             }
@@ -103,13 +146,17 @@ struct LotteryView: View {
         var win: Bool? = nil
         if let w = d.dict["win"], case .bool(let b) = w { win = b }
         let prizeName = findField(d, keys: ["prizeName", "name", "title"])
+        let prizeImage = findImageURL(d)
+        let result: TenDrawResult
         if win == false {
-            return TenDrawResult(id: 0, win: false, text: msg.isEmpty ? "没抽中" : msg)
+            result = TenDrawResult(id: 0, win: false, text: msg.isEmpty ? "没抽中" : msg)
         } else if !prizeName.isEmpty {
-            return TenDrawResult(id: 0, win: true, text: prizeName)
+            result = TenDrawResult(id: 0, win: true, text: prizeName, image: prizeImage)
         } else {
-            return TenDrawResult(id: 0, win: win == true, text: msg.isEmpty ? "抽奖完成，去我的奖品里看看" : msg)
+            result = TenDrawResult(id: 0, win: win == true, text: msg.isEmpty ? "抽奖完成，去我的奖品里看看" : msg, image: prizeImage)
         }
+        saveRecord(win: result.win, text: result.text, image: result.image)
+        return result
     }
 
     func draw() {
@@ -141,7 +188,7 @@ struct LotteryView: View {
             for i in 1...10 {
                 do {
                     let r = try await drawOnce()
-                    tenResults.append(TenDrawResult(id: i, win: r.win, text: r.text))
+                    tenResults.append(TenDrawResult(id: i, win: r.win, text: r.text, image: r.image))
                     drawProgress = i
                 } catch {
                     stopReason = error.localizedDescription
@@ -234,12 +281,47 @@ struct LotteryView: View {
                     ForEach(myPrizes) { p in prizeRow(p) }
                 }
             }
+            Section {
+                if drawRecords.isEmpty {
+                    Text("还没有抽奖记录").foregroundStyle(.secondary)
+                } else {
+                    ForEach(drawRecords) { r in
+                        HStack(spacing: 12) {
+                            if r.win {
+                                ProductImageView(image: r.image, size: 44)
+                            } else {
+                                Image(systemName: "ticket")
+                                    .frame(width: 44, height: 44)
+                                    .foregroundStyle(.secondary)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(r.win ? "抽中：\(r.text)" : r.text)
+                                    .foregroundStyle(r.win ? .red : .secondary)
+                                    .fontWeight(r.win ? .bold : .regular)
+                                Text(r.timeText).font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("抽奖记录")
+                    Spacer()
+                    if !drawRecords.isEmpty {
+                        Button("清空") {
+                            drawRecords = []
+                            UserDefaults.standard.removeObject(forKey: "lotteryDrawRecords")
+                        }
+                        .font(.footnote)
+                    }
+                }
+            }
         }
         .navigationTitle("积分抽奖")
         .toolbar {
             Button("刷新") { load() }.disabled(loading || drawing)
         }
-        .onAppear { if info == nil { load() } }
+        .onAppear { loadRecords(); if info == nil { load() } }
         .sheet(isPresented: $showTenResults) {
             NavigationStack {
                 List {
