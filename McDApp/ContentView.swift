@@ -410,8 +410,13 @@ final class AppStore: ObservableObject {
             let r = try await self.client.callTool(token: self.token, name: "query-meals", arguments: self.toolArgs())
             self.meals = Self.parseMeals(r)
             var imgCache = UserDefaults.standard.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
-            for m in self.meals where !m.image.isEmpty { imgCache[m.code] = normalizeImageURL(m.image) }
+            var nameImgCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
+            for m in self.meals where !m.image.isEmpty {
+                imgCache[m.code] = normalizeImageURL(m.image)
+                nameImgCache[m.name] = normalizeImageURL(m.image)
+            }
             UserDefaults.standard.set(imgCache, forKey: "mealImageCache")
+            UserDefaults.standard.set(nameImgCache, forKey: "mealImageNameCache")
             var catImgs: [String: String] = [:]
             let data = r.dict["data"] ?? r
             for cat in data.dict["categories"]?.list ?? [] {
@@ -1464,6 +1469,37 @@ struct MealDetailView: View {
         if !cached.isEmpty { return cached }
         if let meal = store.meals.first(where: { $0.code == code }), !meal.image.isEmpty {
             return normalizeImageURL(meal.image)
+        }
+        let name = choice.str(["name", "productName", "mealName", "title"])
+        if !name.isEmpty {
+            let nameCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
+            if let img = nameCache[name], !img.isEmpty { return img }
+            if let meal = store.meals.first(where: { $0.name == name && !$0.image.isEmpty }) {
+                return normalizeImageURL(meal.image)
+            }
+            func normalized(_ s: String) -> String {
+                s.filter { !$0.isWhitespace && !$0.isNumber && !"()（）-·/块根份杯个".contains($0) }
+            }
+            let target = normalized(name)
+            if target.count >= 3 {
+                let candidates = store.meals.filter { !$0.image.isEmpty }.compactMap { meal -> (Int, Meal)? in
+                    let candidate = normalized(meal.name)
+                    guard candidate.count >= 3,
+                          candidate == target || candidate.contains(target) || target.contains(candidate)
+                    else { return nil }
+                    return (min(candidate.count, target.count), meal)
+                }
+                if let best = candidates.max(by: { $0.0 < $1.0 }) {
+                    return normalizeImageURL(best.1.image)
+                }
+                for (cachedName, img) in nameCache where !img.isEmpty {
+                    let candidate = normalized(cachedName)
+                    if candidate.count >= 3,
+                       candidate == target || candidate.contains(target) || target.contains(candidate) {
+                        return img
+                    }
+                }
+            }
         }
         return ""
     }
