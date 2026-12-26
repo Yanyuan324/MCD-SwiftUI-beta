@@ -17,6 +17,7 @@ struct CouponAssistantView: View {
     @State private var resultText: String?
     @State private var errorText: String?
     @State private var detailItem: ClaimableCouponItem?
+    @AppStorage("couponBigCard") private var couponBigCard = true
 
     func parseItems(_ r: JSONValue) -> [ClaimableCouponItem] {
         var seen = Set<String>()
@@ -102,7 +103,69 @@ struct CouponAssistantView: View {
         .padding(.vertical, 4)
     }
 
+
+    @ViewBuilder
+    func card(_ item: ClaimableCouponItem) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            if !displayImage(item).isEmpty {
+                ProductImageView(image: displayImage(item), size: 108)
+            } else {
+                Image(systemName: "ticket.fill").font(.largeTitle).foregroundStyle(.orange)
+                    .frame(width: 108, height: 108)
+                    .background(Color.gray.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.name).font(.headline).lineLimit(2)
+                if !item.desc.isEmpty {
+                    Text(item.desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                if !item.timeText.isEmpty {
+                    Text(item.timeText).font(.caption).foregroundStyle(.secondary)
+                }
+                if !item.statusText.isEmpty && item.statusText != "请求成功" {
+                    Text(item.statusText).font(.caption).foregroundStyle(.orange)
+                }
+                Spacer(minLength: 4)
+                HStack {
+                    Spacer()
+                    Text("查看").font(.subheadline).fontWeight(.medium).foregroundStyle(.black)
+                        .padding(.horizontal, 14).padding(.vertical, 6)
+                        .background(Color.yellow, in: Capsule())
+                }
+            }
+            .frame(minHeight: 108)
+        }
+        .padding(12)
+        .background(Color.white)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
+        .contentShape(Rectangle())
+    }
+
     var body: some View {
+        Group {
+        if couponBigCard {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    Button { claimAll() } label: {
+                        HStack { Spacer(); if claiming { ProgressView() }; Text(claiming ? "领券中…" : "领券助手：一键领全部").bold(); Spacer() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 1, green: 0.78, blue: 0))
+                    .foregroundStyle(.black)
+                    .disabled(claiming)
+                    if loading && coupons.isEmpty {
+                        HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }
+                    } else if coupons.isEmpty {
+                        Text("暂无可领优惠券").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(coupons) { item in card(item).onTapGesture { detailItem = item } }
+                    }
+                }
+                .padding(12)
+            }
+            .background(Color.gray.opacity(0.06))
+        } else {
         List {
             Section {
                 Button {
@@ -130,6 +193,8 @@ struct CouponAssistantView: View {
                     ForEach(coupons) { item in row(item).contentShape(Rectangle()).onTapGesture { detailItem = item } }
                 }
             }
+        }
+        }
         }
         .navigationTitle("领券助手")
         .navigationBarTitleDisplayMode(.inline)
