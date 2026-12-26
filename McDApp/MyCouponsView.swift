@@ -14,6 +14,10 @@ struct MyCoupon: Identifiable {
     var unavailableReason: String = ""
     var canUseInStore: Bool = true
     var canUseDelivery: Bool = true
+    // 算价/下单绑定券必须同时传 couponId + couponCode；订单券不绑商品，靠服务端自动立减
+    var couponId: String = ""
+    var couponCode: String = ""
+    var isOrderCoupon: Bool = false
     var channelText: String {
         if canUseInStore && canUseDelivery { return "到店、外送可用" }
         if canUseDelivery { return "外送可用" }
@@ -566,6 +570,14 @@ struct MyCouponsView: View {
                 let product = CouponFieldSupport.productInfo(item)
                 let availability = CouponFieldSupport.availability(item)
                 let channels = CouponFieldSupport.channels(item)
+                let couponId = item.str(["couponId", "id", "userCouponId"])
+                let couponCode = item.str(["couponCode", "code", "serialNo"])
+                let promotionType = item.field(["couponPromotionType"])?.number ?? 0
+                let childrenType = item.field(["promotionChildrenType"])?.number ?? 0
+                let tagText = (item.field(["tags"])?.list ?? [])
+                    .map { $0.str(["value", "label", "name"]) }.joined(separator: " ")
+                let isOrderCoupon = promotionType == 2 || childrenType == 31
+                    || tagText.contains("order coupon") || tagText.contains("订单券")
                 out.append(MyCoupon(
                     id: uid,
                     name: name,
@@ -585,7 +597,10 @@ struct MyCouponsView: View {
                     isAvailable: availability.available,
                     unavailableReason: availability.reason,
                     canUseInStore: channels.inStore,
-                    canUseDelivery: channels.delivery
+                    canUseDelivery: channels.delivery,
+                    couponId: couponId,
+                    couponCode: couponCode,
+                    isOrderCoupon: isOrderCoupon
                 ))
             }
         }
