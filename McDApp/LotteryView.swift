@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct LotteryPrize: Identifiable {
     let id: String
@@ -46,6 +47,13 @@ struct LotteryView: View {
     @State private var drawRecords: [DrawRecord] = []
     @State private var showRecords = false
     @State private var showMyPrizes = false
+    @State private var showClearRecordsConfirm = false
+    @State private var showConcurrentConfirm = false
+    @State private var loadingPrizes = false
+    @State private var showSingleResult = false
+    @State private var singleWin = false
+    @State private var resultsAppeared = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var data: JSONValue {
         guard let info else { return .null }
@@ -108,8 +116,17 @@ struct LotteryView: View {
     }
 
     func saveRecord(win: Bool, text: String, image: String) {
-        let record = DrawRecord(id: UUID().uuidString, time: Date().timeIntervalSince1970, win: win, text: text, image: image)
-        drawRecords = Array(([record] + drawRecords).prefix(200))
+        saveRecordsBatch([TenDrawResult(id: 1, win: win, text: text, image: image)])
+    }
+
+    // 一批只写一次盘；整块按第 1..10 次顺序放在最上面，和结果弹窗顺序一致
+    func saveRecordsBatch(_ results: [TenDrawResult]) {
+        guard !results.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        let block = results.sorted { $0.id < $1.id }.map {
+            DrawRecord(id: UUID().uuidString, time: now, win: $0.win, text: $0.text, image: $0.image)
+        }
+        drawRecords = Array((block + drawRecords).prefix(200))
         if let data = try? JSONEncoder().encode(drawRecords) {
             UserDefaults.standard.set(data, forKey: "lotteryDrawRecords")
         }
@@ -122,13 +139,12 @@ struct LotteryView: View {
         }
     }
 
-    func load() {
-        guard !loading else { return }
-        loading = true
+    func loadMyPrizes() {
+        guard !loadingPrizes else { return }
+        loadingPrizes = true
         Task {
-            defer { loading = false }
+            defer { loadingPrizes = false }
             do {
-                info = try await store.client.callTool(token: store.token, name: "query-lottery-info", arguments: [:])
                 let r = try await store.client.callTool(token: store.token, name: "query-my-prizes",
                                                         arguments: ["pageNum": .number(1), "pageSize": .number(50)])
                 let d = r.dict["data"] ?? r
@@ -138,6 +154,20 @@ struct LotteryView: View {
                 errorText = error.localizedDescription
             }
         }
+    }
+
+    func load() {
+        guard !loading else { return }
+        loading = true
+        Task {
+            defer { loading = false }
+            do {
+                info = try await store.client.callTool(token: store.token, name: "query-lottery-info", arguments: [:])
+            } catch {
+                errorText = error.localizedDescription
+            }
+        }
+        loadMyPrizes()
     }
 
     func drawOnce(save: Bool = true) async throws -> TenDrawResult {
@@ -174,7 +204,10 @@ struct LotteryView: View {
             defer { drawing = false }
             do {
                 let r = try await drawOnce()
+                singleWin = r.win
                 resultText = r.win ? "抽中了：\(r.text)" : r.text
+                if r.win { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+                showSingleResult = true
                 load()
                 store.loadPoints()
             } catch {
@@ -249,14 +282,13 @@ struct LotteryView: View {
                     } else {
                         let reason = failure ?? "抽奖失败"
                         failures.append(reason)
-                        collected.append(TenDrawResult(id: i, win: false, text: "失败：\(reason)"))
+                        collected.append(TenDrawResult(id: i, win: false,
+                                                       text: "失败：\(String(reason.prefix(60)))"))
                     }
                 }
             }
             collected.sort { $0.id < $1.id }
-            for r in collected where succeeded.contains(r.id) {
-                saveRecord(win: r.win, text: r.text, image: r.image)
-            }
+            saveRecordsBatch(collected.filter { succeeded.contains($0.id) })
             tenResults = collected
             load()
             store.loadPoints()
@@ -276,18 +308,14 @@ struct LotteryView: View {
                     if !statusText.isEmpty { Text(statusText).foregroundStyle(.secondary) }
                     if !timeText.isEmpty { Text(timeText).font(.footnote).foregroundStyle(.secondary) }
                     if !drawTypeText.isEmpty { Text(drawTypeText).font(.footnote) }
-                    HStack(spacing: 16) {
-                        if !availablePointText.isEmpty {
-                            Label("积分 \(availablePointText)", systemImage: "circle.circle")
-                        }
-                        if !availableTimesText.isEmpty {
-                            Label("剩余 \(availableTimesText) 次", systemImage: "ticket")
-                        }
-                        if !drawPointText.isEmpty {
-                            Label("每次 \(drawPointText) 积分", systemImage: "minus.circle")
-                        }
+                    HStack(spacing: 0) {
+                        metric(value: availablePointText.isEmpty ? "--" : availablePointText, label: "可用积分")
+                        Divider().frame(height: 34)
+                        metric(value: availableTimesText.isEmpty ? "--" : availableTimesText, label: "剩余次数")
+                        Divider().frame(height: 34)
+                        metric(value: drawPointText.isEmpty ? "--" : drawPointText, label: "每次积分")
                     }
-                    .font(.subheadline)
+                    .padding(.vertical, 4)
                     if !nextConsumptionText.isEmpty {
                         Text(nextConsumptionText).font(.subheadline.bold())
                     }
@@ -308,8 +336,9 @@ struct LotteryView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 1, green: 0.78, blue: 0))
+                    .tint(Design.brandYellow)
                     .foregroundStyle(.black)
+                    .controlSize(.large)
                     Button {
                         drawTen()
                     } label: {
@@ -323,22 +352,11 @@ struct LotteryView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .foregroundStyle(.white)
+                    .controlSize(.large)
                 }
                 .disabled(drawing || loading || eligible == false)
-                Button {
-                    drawTenConcurrent()
-                } label: {
-                    HStack {
-                        Spacer()
-                        if drawingConcurrent { ProgressView() }
-                        Text(drawingConcurrent ? "并发十连抽 \(drawProgress)/10" : "十连抽并发（临时测试）").bold()
-                        Spacer()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.purple)
-                .foregroundStyle(.white)
-                .disabled(drawing || loading || eligible == false)
+                .animation(.easeInOut(duration: 0.2), value: drawing)
+                .animation(.easeInOut(duration: 0.2), value: drawProgress)
             }
             if !pool.isEmpty {
                 Section("奖池") {
@@ -346,10 +364,30 @@ struct LotteryView: View {
                         HStack(alignment: .top, spacing: 12) {
                             ForEach(pool) { p in prizeCard(p) }
                         }
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 4)
                     }
-                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
+            }
+            Section {
+                Button {
+                    showConcurrentConfirm = true
+                } label: {
+                    HStack {
+                        Spacer()
+                        if drawingConcurrent { ProgressView() }
+                        Text(drawingConcurrent ? "并发十连抽 \(drawProgress)/10" : "十连抽并发（临时测试）")
+                            .font(.subheadline)
+                            .monospacedDigit()
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(.secondary)
+                .disabled(drawing || loading || eligible == false)
+            } footer: {
+                Text("临时测试用：10 次同时发出，真实扣积分。")
             }
         }
         .navigationTitle("积分抽奖")
@@ -364,13 +402,13 @@ struct LotteryView: View {
             NavigationStack {
                 List {
                     if myPrizes.isEmpty {
-                        Text(loading ? "加载中…" : "还没有奖品").foregroundStyle(.secondary)
+                        Text(loadingPrizes ? "加载中…" : "还没有奖品").foregroundStyle(.secondary)
                     } else {
                         ForEach(myPrizes) { p in prizeRow(p) }
                     }
                 }
                 .navigationTitle("我的奖品")
-                .refreshable { load() }
+                .refreshable { loadMyPrizes() }
                 .toolbar {
                     Button("好") { showMyPrizes = false }
                 }
@@ -389,10 +427,7 @@ struct LotteryView: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         if !drawRecords.isEmpty {
-                            Button("清空") {
-                                drawRecords = []
-                                UserDefaults.standard.removeObject(forKey: "lotteryDrawRecords")
-                            }
+                            Button("清空", role: .destructive) { showClearRecordsConfirm = true }
                         }
                     }
                     ToolbarItem(placement: .topBarTrailing) {
@@ -405,8 +440,17 @@ struct LotteryView: View {
         .sheet(isPresented: $showTenResults) {
             NavigationStack {
                 List {
-                    Section("共抽 \(tenResults.filter { $0.id != 99 }.count) 次，中奖 \(tenResults.filter { $0.win }.count) 次") {
-                        ForEach(tenResults) { r in
+                    Section {
+                        let done = tenResults.filter { $0.id != 99 }
+                        let failed = done.filter { $0.text.hasPrefix("失败：") }.count
+                        Text("共抽 \(done.count) 次，中奖 \(done.filter { $0.win }.count) 次"
+                             + (failed > 0 ? "，失败 \(failed) 次" : ""))
+                            .font(.subheadline.bold())
+                        if failed > 0 {
+                            Text("失败的那次可能已经扣了积分，去核对一下积分和我的奖品。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(tenResults.enumerated()), id: \.element.id) { index, r in
                             HStack(spacing: 10) {
                                 if r.id == 99 {
                                     Image(systemName: "exclamationmark.circle").foregroundStyle(.red)
@@ -421,25 +465,73 @@ struct LotteryView: View {
                                     }
                                 }
                             }
+                            .listRowBackground(r.win ? Color.red.opacity(0.08) : Color.clear)
+                            .opacity(resultsAppeared || reduceMotion ? 1 : 0)
+                            .offset(y: resultsAppeared || reduceMotion ? 0 : 6)
+                            .animation(reduceMotion ? nil
+                                       : .easeOut(duration: 0.18).delay(min(Double(index) * 0.02, 0.24)),
+                                       value: resultsAppeared)
                         }
                     }
                 }
+                .onAppear { resultsAppeared = false; DispatchQueue.main.async { resultsAppeared = true } }
                 .navigationTitle("十连抽结果")
                 .toolbar {
                     Button("好") { showTenResults = false }
                 }
             }
         }
-        .alert("抽奖结果", isPresented: Binding(get: { resultText != nil }, set: { if !$0 { resultText = nil } })) {
-            Button("好") { resultText = nil }
+        .sheet(isPresented: $showSingleResult) {
+            VStack(spacing: 16) {
+                Image(systemName: singleWin ? "gift.fill" : "ticket")
+                    .font(.system(size: 52))
+                    .foregroundStyle(singleWin ? .red : .secondary)
+                    .symbolEffect(.bounce, value: showSingleResult)
+                Text(resultText ?? "")
+                    .font(.title3.bold())
+                    .multilineTextAlignment(.center)
+                Button("好") { showSingleResult = false }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Design.brandYellow)
+                    .foregroundStyle(.black)
+                    .controlSize(.large)
+            }
+            .padding(24)
+            .presentationDetents([.height(280)])
+        }
+        .alert("清空抽奖记录？", isPresented: $showClearRecordsConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清空", role: .destructive) {
+                drawRecords = []
+                UserDefaults.standard.removeObject(forKey: "lotteryDrawRecords")
+            }
         } message: {
-            Text(resultText ?? "")
+            Text("清空后找不回来。")
+        }
+        .alert("并发十连抽？", isPresented: $showConcurrentConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("开始") { drawTenConcurrent() }
+        } message: {
+            Text("10 次同时发出，真实扣积分。部分失败时，失败的那次也可能已经扣分发奖，记得核对积分和我的奖品。")
         }
         .alert("出错了", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
             Button("好") { errorText = nil }
         } message: {
             Text(errorText ?? "")
         }
+    }
+
+    @ViewBuilder
+    func metric(value: String, label: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.headline)
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .animation(.spring(response: 0.3, dampingFraction: 0.8), value: value)
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder
@@ -452,6 +544,7 @@ struct LotteryView: View {
             } else {
                 Image(systemName: "ticket")
                     .frame(width: 44, height: 44)
+                    .background(Color.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                     .foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 3) {
@@ -493,7 +586,12 @@ struct LotteryView: View {
                     .lineLimit(1)
             }
         }
-        .frame(width: 108)
+        .frame(width: 120)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 6)
+        .background(Color.gray.opacity(0.06), in: RoundedRectangle(cornerRadius: Design.smallRadius))
+        .overlay(RoundedRectangle(cornerRadius: Design.smallRadius)
+            .stroke(Color.secondary.opacity(0.12), lineWidth: 1))
     }
 
     @ViewBuilder
