@@ -60,6 +60,7 @@ final class McdNativeWalletBridge: ObservableObject {
     @Published var cloudFavorites: [McdCloudFavoriteStore] = []
     @Published var cloudMenuCategories: [McdCloudMenuCategory] = []
     @Published var cloudStatus: String?
+    private var cloudGeneration = 0
     private var cloudOrderCursor = ""
 
     private var client: McdNativePayClient?
@@ -364,6 +365,8 @@ final class McdNativeWalletBridge: ObservableObject {
     // MARK: - Cloud display data (login mode)
 
     func clearCloudData() {
+        cloudGeneration += 1
+        walletBalanceCents = nil
         cloudProfile = nil
         cloudOrders = []
         cloudOrderCursor = ""
@@ -384,9 +387,10 @@ final class McdNativeWalletBridge: ObservableObject {
     private func cloudCall<T>(_ operation: (McdNativePayClient) async throws -> T) async -> T? {
         guard let client else { return nil }
         let generation = accountGeneration
+        let cloudGen = cloudGeneration
         do {
             let value = try await operation(client)
-            return generation == accountGeneration ? value : nil
+            return generation == accountGeneration && cloudGen == cloudGeneration ? value : nil
         } catch McdNativePayError.sessionExpired {
             guard await refreshSession(), generation == accountGeneration,
                   let refreshed = self.client else {
@@ -398,7 +402,7 @@ final class McdNativeWalletBridge: ObservableObject {
             }
             do {
                 let value = try await operation(refreshed)
-                return generation == accountGeneration ? value : nil
+                return generation == accountGeneration && cloudGen == cloudGeneration ? value : nil
             } catch {
                 if generation == accountGeneration { cloudStatus = error.localizedDescription }
                 AppLog.log("cloud", "云端请求失败：\(error.localizedDescription)")
