@@ -150,6 +150,8 @@ final class AppStore: ObservableObject {
     @Published var mealSpecCache: [String: Bool] = [:]
     @Published var checkingSpecCodes: Set<String> = []
     var mealRoundsCache: [String: [JSONValue]] = [:]
+    var mealDescriptionCache: [String: String] = [:]
+    var mealDetailImageCache: [String: String] = [:]
     var pickupStore: Store?
     @Published var currentLocation: CLLocation?
 
@@ -198,6 +200,15 @@ final class AppStore: ObservableObject {
         let r = try await client.callTool(token: token, name: "query-meal-detail", arguments: detailArgs)
         let data = r.dict["data"] ?? r
         let rounds = data.dict["rounds"]?.list ?? []
+        let detailObjects = [data, data.dict["meal"] ?? .null, data.dict["product"] ?? .null, data.dict["detail"] ?? .null]
+        for obj in detailObjects {
+            let desc = obj.str(["description", "desc", "detailDesc", "productDesc", "mealDesc", "introduction", "intro"])
+            if !desc.isEmpty { mealDescriptionCache[meal.code] = desc; break }
+        }
+        for obj in detailObjects {
+            let img = normalizeImageURL(obj.str(["image", "imageUrl", "mainImage", "mainImageUrl", "productImage", "cover", "coverUrl"]))
+            if !img.isEmpty { mealDetailImageCache[meal.code] = img; break }
+        }
         mealRoundsCache[meal.code] = rounds
         mealSpecCache[meal.code] = !rounds.isEmpty
         return rounds
@@ -404,6 +415,8 @@ final class AppStore: ObservableObject {
         guard let store = selectedStore else { return }
         mealSpecCache = [:]
         mealRoundsCache = [:]
+        mealDescriptionCache = [:]
+        mealDetailImageCache = [:]
         checkingSpecCodes = []
         run {
             _ = store
@@ -1517,87 +1530,205 @@ struct MealDetailView: View {
         }
     }
 
+    var detailDescription: String { store.mealDescriptionCache[meal.code] ?? "" }
+    var heroImage: String {
+        let img = store.mealDetailImageCache[meal.code] ?? ""
+        return img.isEmpty ? meal.image : img
+    }
+    var totalPrice: Double { ((meal.price ?? 0) + extraTotal) * Double(quantity) }
+    func diffText(_ choice: JSONValue) -> String {
+        let d = diff(choice)
+        let v = abs(d) >= 1000 ? abs(d) / 100 : abs(d)
+        let amount = v == floor(v) ? String(format: "¥%.0f", v) : String(format: "¥%.1f", v)
+        return d < 0 ? "- \(amount)" : "+ \(amount)"
+    }
+    func originalPrice(_ choice: JSONValue) -> Double? {
+        choice.field(["originalPrice", "originPrice", "singlePrice", "unitPrice", "price"])?.number
+    }
+    func addToCart() {
+        var roundList: JSONValue?
+        var specParts: [String] = []
+        if !rounds.isEmpty {
+            var arr: [JSONValue] = []
+            for (ri, round) in rounds.enumerated() {
+                let cs = choices(round)
+                guard let idx = picks[ri], cs.indices.contains(idx) else { continue }
+                let choice = cs[idx]
+                let roundId = round.str(["round", "roundId", "id"])
+                arr.append(.object([
+                    "round": .string(roundId.isEmpty ? "\(ri + 1)" : roundId),
+                    "comboItemList": .array([.object([
+                        "code": .string(choice.str(["code", "productCode"])),
+                        "quantity": .number(1)
+                    ])])
+                ]))
+                specParts.append(choice.str(["name", "productName"]))
+            }
+            roundList = .array(arr)
+        }
+        store.addSpecItem(meal: meal, quantity: quantity, roundList: roundList,
+                          specText: specParts.joined(separator: "、"), extraPrice: extraTotal)
+        dismiss()
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    HStack(spacing: 12) {
-                        if let url = URL(string: meal.image), meal.image.hasPrefix("http") {
-                            AsyncImage(url: url) { img in img.resizable().scaledToFill() }
-                                placeholder: { Color.gray.opacity(0.15) }
-                                .frame(width: 64, height: 64)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                        VStack(alignment: .leading) {
-                            Text(meal.name).font(.headline)
-                            if let p = meal.price {
-                                Text(formatPrice(p + extraTotal)).foregroundStyle(.orange)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ZStack(alignment: .topLeading) {
+                        Color.black
+                        if let url = URL(string: normalizeImageURL(heroImage)),
+                           normalizeImageURL(heroImage).hasPrefix("http") {
+                            AsyncImage(url: url) { img in
+                                img.resizable().scaledToFit()
+                            } placeholder: {
+                                Color.black
                             }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 300)
+                        } else {
+                            Color.black.frame(height: 180)
                         }
+                        Button { dismiss() } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.title3.bold())
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 40)
+                        }
+                        .padding(.leading, 8)
+                        .padding(.top, 8)
                     }
-                }
-                if loading {
-                    Section { HStack { ProgressView(); Text("加载规格…") } }
-                } else if rounds.isEmpty {
-                    Section {
-                        Text(loadError ?? "这个餐品没有可选规格，直接加入购物车就行")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                ForEach(Array(rounds.enumerated()), id: \.offset) { ri, round in
-                    Section(round.str(["name", "title", "roundName"]).isEmpty ? "选一项" : round.str(["name", "title", "roundName"])) {
-                        ForEach(Array(choices(round).enumerated()), id: \.offset) { ci, choice in
-                            Button { picks[ri] = ci } label: {
-                                HStack(spacing: 12) {
-                                    ProductImageView(image: choiceImage(choice), size: 44)
-                                    Text(choice.str(["name", "productName"])).foregroundStyle(.primary)
-                                    Spacer()
-                                    let d = diff(choice)
-                                    if d != 0 {
-                                        Text(d > 0 ? "+\(formatPrice(d))" : formatPrice(d))
-                                            .font(.subheadline).foregroundStyle(.orange)
-                                    }
-                                    if picks[ri] == ci {
-                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(alignment: .center, spacing: 12) {
+                            Text(meal.name)
+                                .font(.title3.bold())
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            HStack(spacing: 12) {
+                                Button {
+                                    quantity = max(1, quantity - 1)
+                                } label: {
+                                    Image(systemName: "minus")
+                                        .frame(width: 30, height: 30)
+                                        .overlay(Circle().stroke(Color.gray.opacity(0.35)))
+                                }
+                                .foregroundStyle(quantity > 1 ? .primary : .secondary)
+                                .disabled(quantity <= 1)
+                                Text("\(quantity)").font(.headline)
+                                    .frame(minWidth: 18)
+                                Button {
+                                    quantity = min(20, quantity + 1)
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.headline)
+                                        .foregroundStyle(.black)
+                                        .frame(width: 30, height: 30)
+                                        .background(Color.yellow)
+                                        .clipShape(Circle())
+                                }
+                                .disabled(quantity >= 20)
+                            }
+                            .fixedSize()
+                        }
+                        if !detailDescription.isEmpty {
+                            Text(detailDescription)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if loading {
+                            HStack { ProgressView(); Text("加载规格…") }
+                                .padding(.vertical, 12)
+                        } else if rounds.isEmpty {
+                            Text(loadError ?? "这个餐品没有可选规格，直接加入购物车就行")
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 12)
+                        }
+                        ForEach(Array(rounds.enumerated()), id: \.offset) { ri, round in
+                            let roundName = round.str(["name", "title", "roundName"])
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("选择\(roundName.isEmpty ? "一项" : roundName)（单选）")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
+                                          alignment: .leading, spacing: 12) {
+                                    ForEach(Array(choices(round).enumerated()), id: \.offset) { ci, choice in
+                                        let selected = picks[ri] == ci
+                                        Button { picks[ri] = ci } label: {
+                                            VStack(spacing: 6) {
+                                                ProductImageView(image: choiceImage(choice), size: 72)
+                                                Text(choice.str(["name", "productName"]))
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(.primary)
+                                                    .multilineTextAlignment(.center)
+                                                    .lineLimit(2)
+                                                    .frame(minHeight: 40, alignment: .top)
+                                                HStack(spacing: 4) {
+                                                    Text(diffText(choice))
+                                                        .font(.subheadline)
+                                                        .foregroundStyle(.primary)
+                                                    if let original = originalPrice(choice), original > 0 {
+                                                        Text(formatPrice(original))
+                                                            .font(.caption)
+                                                            .foregroundStyle(.secondary)
+                                                            .strikethrough()
+                                                    }
+                                                }
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 10)
+                                            .padding(.horizontal, 4)
+                                            .background(selected ? Color.gray.opacity(0.08) : Color.clear)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .overlay(alignment: .topTrailing) {
+                                                if selected {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.caption.bold())
+                                                        .foregroundStyle(.black)
+                                                        .frame(width: 24, height: 24)
+                                                        .background(Color.yellow)
+                                                        .clipShape(Circle())
+                                                        .padding(4)
+                                                } else {
+                                                    Circle()
+                                                        .stroke(Color.gray.opacity(0.4))
+                                                        .frame(width: 24, height: 24)
+                                                        .padding(4)
+                                                }
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
                                     }
                                 }
                             }
+                            .padding(.top, 8)
                         }
                     }
-                }
-                Section {
-                    Stepper("数量：\(quantity)", value: $quantity, in: 1...20)
-                    Button("加入购物车") {
-                        var roundList: JSONValue?
-                        var specParts: [String] = []
-                        if !rounds.isEmpty {
-                            var arr: [JSONValue] = []
-                            for (ri, round) in rounds.enumerated() {
-                                let cs = choices(round)
-                                guard let idx = picks[ri], cs.indices.contains(idx) else { continue }
-                                let choice = cs[idx]
-                                let roundId = round.str(["round", "roundId", "id"])
-                                arr.append(.object([
-                                    "round": .string(roundId.isEmpty ? "\(ri + 1)" : roundId),
-                                    "comboItemList": .array([.object([
-                                        "code": .string(choice.str(["code", "productCode"])),
-                                        "quantity": .number(1)
-                                    ])])
-                                ]))
-                                specParts.append(choice.str(["name", "productName"]))
-                            }
-                            roundList = .array(arr)
-                        }
-                        store.addSpecItem(meal: meal, quantity: quantity, roundList: roundList,
-                                          specText: specParts.joined(separator: "、"), extraPrice: extraTotal)
-                        dismiss()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 18)
+                    .padding(.bottom, 24)
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                    .offset(y: -18)
+                    .padding(.bottom, -18)
                 }
             }
-            .navigationTitle("选规格")
-            .navigationBarTitleDisplayMode(.inline)
+            .background(Color.white)
+            .navigationBarHidden(true)
+            .safeAreaInset(edge: .bottom) {
+                Button { addToCart() } label: {
+                    Text("\(formatPrice(totalPrice))  加入购物车")
+                        .font(.headline)
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .background(Color.yellow)
+                        .clipShape(Capsule())
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.white)
+            }
             .task {
                 guard initialRounds == nil else { return }
                 guard store.selectedStore != nil else { loading = false; return }
