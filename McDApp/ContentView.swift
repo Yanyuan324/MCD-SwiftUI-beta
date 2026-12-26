@@ -100,6 +100,10 @@ final class AppStore: ObservableObject {
     @Published var account: JSONValue?
     @Published var orders: [JSONValue] = []
     @Published var selectedTab = 0
+    @Published var isDelivery = false
+    @Published var addresses: [DeliveryAddress] = []
+    @Published var selectedAddress: DeliveryAddress?
+    var pickupStore: Store?
 
     let client = MCPClient()
 
@@ -218,15 +222,106 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func toolArgs() -> [String: JSONValue] {
+        var args: [String: JSONValue] = [
+            "storeCode": .string(selectedStore?.storeCode ?? ""),
+            "orderType": .number(isDelivery ? 2 : 1),
+            "beType": .number(isDelivery ? 2 : 1)
+        ]
+        if isDelivery, let be = selectedStore?.beCode, !be.isEmpty {
+            args["beCode"] = .string(be)
+        }
+        return args
+    }
+
+    func loadAddresses() async {
+        do {
+            let r = try await client.callTool(token: token, name: "delivery-query-addresses",
+                                              arguments: ["beType": .number(2)])
+            var found: [DeliveryAddress] = []
+            for arr in findArrays(r) {
+                for item in arr {
+                    let id = item.str(["addressId", "id"])
+                    let full = item.str(["fullAddress", "address", "detailAddress"])
+                    if id.isEmpty || full.isEmpty { continue }
+                    if found.contains(where: { $0.id == id }) { continue }
+                    found.append(DeliveryAddress(
+                        id: id, fullAddress: full,
+                        contactName: item.str(["contactName", "name", "receiverName"]),
+                        phone: item.str(["phone", "mobile", "contactPhone"])))
+                }
+            }
+            addresses = found
+        } catch {
+            errorText = "配送地址加载失败：\(error.localizedDescription)"
+        }
+    }
+
+    func createAddress(city: String, contactName: String, gender: String, phone: String,
+                       address: String, addressDetail: String) async -> Bool {
+        do {
+            let r = try await client.callTool(token: token, name: "delivery-create-address", arguments: [
+                "beType": .number(2),
+                "city": .string(city),
+                "contactName": .string(contactName),
+                "gender": .string(gender),
+                "phone": .string(phone),
+                "address": .string(address),
+                "addressDetail": .string(addressDetail)
+            ])
+            let msg = r.str(["message"])
+            if !msg.isEmpty && msg != "请求成功" && r.dict["data"] == nil {
+                errorText = "新增地址失败：\(msg)"
+                return false
+            }
+            await loadAddresses()
+            return true
+        } catch {
+            errorText = "新增地址失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func selectDeliveryAddress(_ addr: DeliveryAddress) async -> Bool {
+        busy = true
+        defer { busy = false }
+        do {
+            let r = try await client.callTool(token: token, name: "delivery-query-stores", arguments: [
+                "addressId": .string(addr.id),
+                "beType": .number(2)
+            ])
+            let found = Self.parseStores(r)
+            guard let first = found.first else {
+                errorText = "这个地址没有可配送的餐厅，换个地址试试"
+                return false
+            }
+            if !isDelivery { pickupStore = selectedStore }
+            selectedAddress = addr
+            selectedStore = first
+            isDelivery = true
+            cartItems = []
+            loadMenu()
+            return true
+        } catch {
+            errorText = "查可配送餐厅失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func switchToPickup() {
+        isDelivery = false
+        if let s = pickupStore ?? stores.first {
+            selectedStore = s
+        }
+        cartItems = []
+        loadMenu()
+    }
+
     func loadMenu() {
         guard let store = selectedStore else { return }
         run {
-            let args: [String: JSONValue] = [
-                "storeCode": .string(store.storeCode),
-                "orderType": .number(1),
-                "beType": .number(1)
-            ]
-            let r = try await self.client.callTool(token: self.token, name: "query-meals", arguments: args)
+            _ = store
+            let r = try await self.client.callTool(token: self.token, name: "query-meals", arguments: self.toolArgs())
             self.meals = Self.parseMeals(r)
             if self.meals.isEmpty {
                 let msg = r.str(["message"])
@@ -284,11 +379,8 @@ final class AppStore: ObservableObject {
     }
 
     private func orderArgs() -> [String: JSONValue] {
-        let args: [String: JSONValue] = [
-            "storeCode": .string(selectedStore?.storeCode ?? ""),
-            "orderType": .number(1),
-            "beType": .number(1),
-            "items": .array(cartItems.map { item in
+        var args = toolArgs()
+        args["items"] = .array(cartItems.map { item in
                 var obj: [String: JSONValue] = [
                     "productCode": .string(item.meal.code),
                     "quantity": .number(Double(item.quantity))
@@ -296,7 +388,6 @@ final class AppStore: ObservableObject {
                 if let rl = item.roundList { obj["roundList"] = rl }
                 return .object(obj)
             })
-        ]
         return args
     }
 
@@ -345,7 +436,11 @@ final class AppStore: ObservableObject {
             let calc = try await self.client.callTool(token: self.token, name: "calculate-price", arguments: self.orderArgs())
             self.applyTakeWays(calc)
             var args = self.orderArgs()
-            args["takeWayCode"] = .string(self.takeWayCode)
+            if self.isDelivery {
+                if let addr = self.selectedAddress { args["addressId"] = .string(addr.id) }
+            } else {
+                args["takeWayCode"] = .string(self.takeWayCode)
+            }
             let r = try await self.client.callTool(token: self.token, name: "create-order", arguments: args)
             let data = r.dict["data"] ?? r
             let pay = data.str(["payH5Url", "payUrl", "payURL"])
@@ -653,6 +748,7 @@ struct MenuView: View {
     @State private var selectedCategory: String?
     @State private var showCart = false
     @State private var detailMeal: Meal?
+    @State private var showAddress = false
 
     var categories: [String] {
         var seen: [String] = []
@@ -678,16 +774,26 @@ struct MenuView: View {
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
-            Picker("就餐方式", selection: $store.takeWayCode) {
-                Text("堂食").tag("eat-in")
-                Text("外带").tag("take-in-store")
+            Picker("就餐方式", selection: Binding(
+                get: { store.isDelivery },
+                set: { delivery in
+                    if delivery {
+                        if let addr = store.selectedAddress {
+                            Task { _ = await store.selectDeliveryAddress(addr) }
+                        } else {
+                            showAddress = true
+                        }
+                    } else if store.isDelivery {
+                        store.switchToPickup()
+                    }
+                }
+            )) {
+                Text("堂食").tag(false)
+                Text("外卖").tag(true)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal)
             .padding(.bottom, 8)
-            .onChange(of: store.takeWayCode) { _, _ in
-                store.loadMenu()
-            }
         HStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 0) {
@@ -768,6 +874,7 @@ struct MenuView: View {
         }
         .sheet(isPresented: $showCart) { CartView() }
         .sheet(item: $detailMeal) { meal in MealDetailView(meal: meal) }
+        .sheet(isPresented: $showAddress) { DeliveryAddressView() }
     }
 }
 
@@ -881,12 +988,10 @@ struct MealDetailView: View {
             .task {
                 guard let s = store.selectedStore else { loading = false; return }
                 do {
-                    let r = try await store.client.callTool(token: store.token, name: "query-meal-detail", arguments: [
-                        "storeCode": .string(s.storeCode),
-                        "orderType": .number(1),
-                        "beType": .number(1),
-                        "code": .string(meal.code)
-                    ])
+                    _ = s
+                    var detailArgs = store.toolArgs()
+                    detailArgs["code"] = .string(meal.code)
+                    let r = try await store.client.callTool(token: store.token, name: "query-meal-detail", arguments: detailArgs)
                     let data = r.dict["data"] ?? r
                     rounds = data.dict["rounds"]?.list ?? []
                     for (ri, round) in rounds.enumerated() {
@@ -941,6 +1046,18 @@ struct CartView: View {
                 if store.cartItems.isEmpty {
                     Text("购物车是空的，去点餐页选餐品").foregroundStyle(.secondary)
                 }
+                if store.isDelivery {
+                    Section("麦乐送") {
+                        if let addr = store.selectedAddress {
+                            Text(addr.fullAddress)
+                            let sub = [addr.contactName, addr.phone].filter { !$0.isEmpty }.joined(separator: " ")
+                            if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        if let s = store.selectedStore {
+                            Text("配送餐厅：\(s.name)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
                 Section("取餐方式") {
                     Picker("取餐方式", selection: $store.takeWayCode) {
                         ForEach(store.takeWays, id: \.0) { code, title in
@@ -948,6 +1065,7 @@ struct CartView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                }
                 }
                 Section {
                     HStack {
