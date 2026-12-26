@@ -8,8 +8,248 @@ struct MyCoupon: Identifiable {
     let expireTime: String
     let image: String
     let statusText: String
-    let typeText: String
-    var groupKey: String { [name, desc, usableTime, expireTime, image, statusText, typeText].joined(separator: "|") }
+    var productCodes: [String] = []
+    var productNames: [String] = []
+    var groupKey: String { name }
+}
+
+enum CouponFieldSupport {
+    static func normalizedKey(_ key: String) -> String {
+        key.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    static func walk(_ value: JSONValue, depth: Int = 0, _ body: (String, JSONValue) -> Void) {
+        guard depth < 7 else { return }
+        switch value {
+        case .object(let d):
+            for (k, v) in d {
+                body(normalizedKey(k), v)
+                walk(v, depth: depth + 1, body)
+            }
+        case .array(let a):
+            for v in a { walk(v, depth: depth + 1, body) }
+        default:
+            break
+        }
+    }
+
+    static func formatDate(_ date: Date, dateOnly: Bool = false) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = dateOnly ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm"
+        return f.string(from: date)
+    }
+
+    static func parseDateValue(_ value: JSONValue) -> String {
+        switch value {
+        case .number(let n):
+            return parseDateText(String(n))
+        case .string(let s):
+            return parseDateText(s)
+        default:
+            return ""
+        }
+    }
+
+    static func parseDateText(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        if let n = Double(text), n > 1_000_000_000 {
+            let seconds = n > 10_000_000_000 ? n / 1000 : n
+            return formatDate(Date(timeIntervalSince1970: seconds))
+        }
+        let digits = text.filter { $0.isNumber }
+        if digits.count == 8, text.allSatisfy({ $0.isNumber }) {
+            let f = DateFormatter()
+            f.dateFormat = "yyyyMMdd"
+            if let d = f.date(from: digits) { return formatDate(d, dateOnly: true) }
+        }
+        if digits.count == 14, text.allSatisfy({ $0.isNumber }) {
+            let f = DateFormatter()
+            f.dateFormat = "yyyyMMddHHmmss"
+            if let d = f.date(from: digits) { return formatDate(d) }
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso.date(from: text) { return formatDate(d) }
+        iso.formatOptions = [.withInternetDateTime]
+        if let d = iso.date(from: text) { return formatDate(d) }
+        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss",
+                       "yyyy/MM/dd HH:mm", "yyyy.MM.dd HH:mm:ss", "yyyy.MM.dd HH:mm",
+                       "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm",
+                       "yyyy年MM月dd日 HH:mm", "yyyy年MM月dd日HH:mm",
+                       "yyyy-MM-dd", "yyyy/MM/dd", "yyyy.MM.dd", "yyyy年MM月dd日",
+                       "MM-dd HH:mm", "MM/dd HH:mm"] {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "zh_CN")
+            f.dateFormat = format
+            if let d = f.date(from: text) {
+                return formatDate(d, dateOnly: !format.contains("HH"))
+            }
+        }
+        if text.contains("年") || text.contains("-") || text.contains("/") {
+            return text
+        }
+        return ""
+    }
+
+    static func datesInText(_ text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?"#) else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.matches(in: text, range: range).compactMap { match in
+            guard let r = Range(match.range, in: text) else { return nil }
+            let parsed = parseDateText(String(text[r]))
+            return parsed.isEmpty ? nil : parsed
+        }
+    }
+
+    static func times(_ item: JSONValue, desc: String = "") -> (usable: String, expire: String) {
+        let beginKeys: Set<String> = [
+            "validstarttime", "validbegintime", "validstartdate", "validfrom", "validfromtime",
+            "begintime", "begindate", "starttime", "startdate", "startdatetime", "starttimestamp",
+            "begintimestamp", "effectivetime", "effectivestarttime", "effectivestartdate",
+            "usablestarttime", "usablebegintime", "usestarttime", "usebegintime",
+            "availablestarttime", "availablefrom", "fromtime", "fromdate", "couponstarttime",
+            "gettime", "receivetime", "createtime", "issuedtime", "granttime"
+        ]
+        let endKeys: Set<String> = [
+            "validendtime", "validenddate", "validto", "validtotime", "validuntil", "validityendtime",
+            "endtime", "enddate", "enddatetime", "endtimestamp", "finishtime", "finishdate",
+            "expiretime", "expiredate", "expirytime", "expirydate", "expirationtime", "expirationdate",
+            "usableendtime", "useendtime", "availableendtime", "availableto", "totime", "todate",
+            "invalidtime", "invaliddate", "deadline", "deadlinetime", "lastusetime", "couponendtime",
+            "expiretimestamp", "expirytimestamp"
+        ]
+        let rangeKeys: Set<String> = [
+            "validperiod", "validityperiod", "validtime", "validitytime", "validity", "usetime",
+            "usabletime", "effectivetimeperiod", "effectiveperiod", "availabletime", "timerange",
+            "daterange", "period", "validitytext", "validtext", "usabletimetext", "usetimetext",
+            "timetext", "datetext", "expiretext", "expirytext"
+        ]
+        var begin = ""
+        var end = ""
+        var rangeText = ""
+        var remainText = ""
+        walk(item) { key, value in
+            if begin.isEmpty, beginKeys.contains(key) {
+                begin = parseDateValue(value)
+            }
+            if end.isEmpty, endKeys.contains(key) {
+                end = parseDateValue(value)
+            }
+            if rangeText.isEmpty, rangeKeys.contains(key) {
+                switch value {
+                case .string(let s):
+                    let dates = datesInText(s)
+                    if dates.count >= 2 {
+                        if begin.isEmpty { begin = dates[0] }
+                        if end.isEmpty { end = dates[1] }
+                    } else if dates.count == 1 {
+                        if end.isEmpty { end = dates[0] }
+                    } else if !s.trimmingCharacters(in: .whitespaces).isEmpty {
+                        rangeText = s
+                    }
+                case .array(let a):
+                    let dates = a.map { parseDateValue($0) }.filter { !$0.isEmpty }
+                    if dates.count >= 2 {
+                        if begin.isEmpty { begin = dates[0] }
+                        if end.isEmpty { end = dates[1] }
+                    } else if dates.count == 1, end.isEmpty {
+                        end = dates[0]
+                    }
+                case .object:
+                    let b = value.str(["startTime", "beginTime", "start", "from", "startDate", "beginDate"])
+                    let e = value.str(["endTime", "finishTime", "end", "to", "endDate", "expireTime", "expiryTime"])
+                    if begin.isEmpty { begin = parseDateText(b) }
+                    if end.isEmpty { end = parseDateText(e) }
+                default:
+                    break
+                }
+            }
+            if remainText.isEmpty,
+               ["remaindays", "remainingdays", "daysleft", "expiredays", "validdays", "leftdays"].contains(key),
+               let n = value.number, n >= 0 {
+                remainText = "还剩 \(Int(n)) 天"
+            }
+        }
+        if begin.isEmpty || end.isEmpty {
+            let dates = datesInText(desc)
+            if dates.count >= 2 {
+                if begin.isEmpty { begin = dates[0] }
+                if end.isEmpty { end = dates[1] }
+            } else if dates.count == 1, end.isEmpty,
+                      desc.contains("截止") || desc.contains("到期") || desc.contains("有效期") || desc.contains("至") {
+                end = dates[0]
+            }
+        }
+        var usable = rangeText
+        if usable.isEmpty && (!begin.isEmpty || !end.isEmpty) {
+            usable = begin.isEmpty ? "至 \(end)" : (end.isEmpty ? "\(begin) 起" : "\(begin) 至 \(end)")
+        }
+        if usable.isEmpty { usable = remainText }
+        return (usable, end)
+    }
+
+    static func productInfo(_ item: JSONValue) -> (codes: [String], names: [String]) {
+        let codeKeys: Set<String> = [
+            "productcode", "mealcode", "goodscode", "itemcode", "skucode", "sku",
+            "productid", "mealid", "goodsid", "itemid", "applicableproductcode",
+            "applicablemealcode", "applicablegoodscode", "targetproductcode", "exchangeproductcode"
+        ]
+        let codeListKeys: Set<String> = [
+            "productcodes", "mealcodes", "goodscodes", "itemcodes", "skucodes",
+            "applicableproductcodes", "applicablemealcodes", "productids", "mealids", "goodsids"
+        ]
+        let nameKeys: Set<String> = [
+            "productname", "mealname", "goodsname", "itemname", "skuname",
+            "applicableproductname", "applicablemealname", "targetproductname", "exchangeproductname"
+        ]
+        let productObjectKeys: Set<String> = [
+            "product", "meal", "goods", "item", "applicableproduct", "applicablemeal",
+            "targetproduct", "exchangeproduct", "skuinfo", "productinfo", "mealinfo"
+        ]
+        var codes: [String] = []
+        var names: [String] = []
+        func addCode(_ raw: String) {
+            let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !v.isEmpty && !codes.contains(v) { codes.append(v) }
+        }
+        func addName(_ raw: String) {
+            let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !v.isEmpty && !names.contains(v) { names.append(v) }
+        }
+        walk(item) { key, value in
+            if codeKeys.contains(key) { addCode(value.text) }
+            if nameKeys.contains(key) { addName(value.text) }
+            if codeListKeys.contains(key) {
+                for v in value.list {
+                    if v.dict.isEmpty {
+                        addCode(v.text)
+                    } else {
+                        addCode(v.str(["code", "productCode", "mealCode", "goodsCode", "itemCode", "id"]))
+                        addName(v.str(["name", "productName", "mealName", "goodsName", "title"]))
+                    }
+                }
+                if !value.text.isEmpty {
+                    for part in value.text.split(whereSeparator: { ",，;；|/ ".contains($0) }) {
+                        addCode(String(part))
+                    }
+                }
+            }
+            if productObjectKeys.contains(key), !value.dict.isEmpty {
+                addCode(value.str(["code", "productCode", "mealCode", "goodsCode", "itemCode", "skuCode", "id"]))
+                addName(value.str(["name", "productName", "mealName", "goodsName", "title"]))
+            }
+            if ["products", "meals", "goodslist", "applicableproducts", "applicablemeals"].contains(key) {
+                for v in value.list where !v.dict.isEmpty {
+                    addCode(v.str(["code", "productCode", "mealCode", "goodsCode", "itemCode", "skuCode", "id"]))
+                    addName(v.str(["name", "productName", "mealName", "goodsName", "title"]))
+                }
+            }
+        }
+        return (codes, names)
+    }
 }
 
 struct MyCouponsView: View {
@@ -18,11 +258,10 @@ struct MyCouponsView: View {
     @State private var loading = false
     @State private var errorText: String?
     @State private var expanded: Set<String> = []
-    @State private var typeFilter = "全部"
     @State private var detailCoupon: MyCoupon?
 
     var groups: [(key: String, items: [MyCoupon])] {
-        let filtered = typeFilter == "全部" ? coupons : coupons.filter { $0.typeText == typeFilter }
+        let filtered = coupons
         var order: [String] = []
         var map: [String: [MyCoupon]] = [:]
         for c in filtered {
@@ -32,16 +271,6 @@ struct MyCouponsView: View {
         return order.map { ($0, map[$0] ?? []) }
     }
 
-    func timeText(_ item: JSONValue, keys: [String]) -> String {
-        let v = item.str(keys)
-        if let n = Double(v), n > 1_000_000_000 {
-            let seconds = n > 10_000_000_000 ? n / 1000 : n
-            let f = DateFormatter()
-            f.dateFormat = "yyyy-MM-dd HH:mm"
-            return f.string(from: Date(timeIntervalSince1970: seconds))
-        }
-        return v
-    }
 
     func parse(_ r: JSONValue) -> [MyCoupon] {
         var out: [MyCoupon] = []
@@ -54,30 +283,15 @@ struct MyCouponsView: View {
                 let uid = rawId.isEmpty ? "\(name)-\(arr.count)-\(i)-\(out.count)" : rawId
                 guard !seenIds.contains(uid) else { continue }
                 seenIds.insert(uid)
-                let begin = timeText(item, keys: ["validStartTime", "beginTime", "startTime", "usableStartTime", "effectiveTime", "startDate"])
-                let end = timeText(item, keys: ["validEndTime", "endTime", "expireTime", "expiryTime", "usableEndTime", "invalidTime", "endDate", "deadline"])
-                var usable = item.str(["usableTimeText", "validText", "timeText", "useTimeText"])
-                if usable.isEmpty && (!begin.isEmpty || !end.isEmpty) {
-                    usable = begin.isEmpty ? "至 \(end)" : (end.isEmpty ? "\(begin) 起" : "\(begin) 至 \(end)")
-                }
-                let typeRaw = item.str(["couponTypeText", "couponType", "typeText", "type", "useTypeText", "channelText", "sceneText"])
-                let joined = name + item.str(["description", "desc", "subTitle", "subtitle", "ruleText", "useRule", "remark", "couponDesc"]) + typeRaw
-                let couponType: String
-                if joined.contains("麦乐送") || joined.contains("外卖") || joined.contains("配送") {
-                    couponType = "外卖券"
-                } else if joined.contains("到店") || joined.contains("堂食") || joined.contains("自取") || joined.contains("取餐") {
-                    couponType = "到店券"
-                } else if joined.contains("立减") || joined.contains("满减") || joined.contains("减") {
-                    couponType = "立减券"
-                } else {
-                    couponType = "通用券"
-                }
+                let desc = item.str(["description", "desc", "subTitle", "subtitle", "ruleText", "useRule", "remark", "couponDesc"])
+                let couponTimes = CouponFieldSupport.times(item, desc: desc)
+                let product = CouponFieldSupport.productInfo(item)
                 out.append(MyCoupon(
                     id: uid,
                     name: name,
-                    desc: item.str(["description", "desc", "subTitle", "subtitle", "ruleText", "useRule", "remark", "couponDesc"]),
-                    usableTime: usable,
-                    expireTime: end,
+                    desc: desc,
+                    usableTime: couponTimes.usable,
+                    expireTime: couponTimes.expire,
                     image: {
                         let direct = item.str(["imageUrl", "image", "imageURL", "imgUrl", "imgURL", "picUrl", "picURL",
                                                "picture", "pictureUrl", "photo", "photoUrl", "thumbnail", "thumbnailUrl",
@@ -86,7 +300,8 @@ struct MyCouponsView: View {
                         return direct.isEmpty ? findImageURL(item) : direct
                     }(),
                     statusText: item.str(["statusText", "status", "useStatusText"]),
-                    typeText: couponType
+                    productCodes: product.codes,
+                    productNames: product.names
                 ))
             }
         }
@@ -120,13 +335,8 @@ struct MyCouponsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(c.name).font(.subheadline.bold())
-                    Text(c.typeText)
-                        .font(.caption.bold())
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.18), in: Capsule())
-                        .foregroundStyle(.orange)
                     if isGroup {
-                        Text("×\(count)")
+                        Text("共\(count)张")
                             .font(.caption.bold())
                             .padding(.horizontal, 7).padding(.vertical, 2)
                             .background(Color(red: 1, green: 0.78, blue: 0), in: Capsule())
@@ -157,17 +367,10 @@ struct MyCouponsView: View {
 
     var body: some View {
         List {
-            Section {
-                Picker("类型", selection: $typeFilter) {
-                    ForEach(["全部", "立减券", "到店券", "外卖券"], id: \.self) { Text($0).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .listRowBackground(Color.clear)
-            }
             if loading && coupons.isEmpty {
                 HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }
             } else if coupons.isEmpty {
-                Text(typeFilter == "全部" ? "暂无优惠券" : "暂无\(typeFilter)").foregroundStyle(.secondary)
+                Text("暂无优惠券").foregroundStyle(.secondary)
             } else {
                 ForEach(groups, id: \.key) { group in
                     if group.items.count == 1, let c = group.items.first {
@@ -223,28 +426,9 @@ struct CouponDetailView: View {
     @Environment(\.dismiss) var dismiss
     let coupon: MyCoupon
 
-    var useTitle: String {
-        switch coupon.typeText {
-        case "到店券": return "去堂食点餐用券"
-        case "外卖券": return "去麦乐送用券"
-        default: return "去点餐用券"
-        }
-    }
-
     func useCoupon() {
-        switch coupon.typeText {
-        case "到店券":
-            if store.isDelivery { store.switchToPickup() }
-            store.selectedTab = 0
-        case "外卖券":
-            store.selectedTab = 0
-            if let addr = store.selectedAddress {
-                Task { _ = await store.selectDeliveryAddress(addr) }
-            }
-        default:
-            store.selectedTab = 0
-        }
         dismiss()
+        Task { await store.useCoupon(coupon) }
     }
 
     var body: some View {
@@ -262,11 +446,6 @@ struct CouponDetailView: View {
                     }
                     HStack(spacing: 8) {
                         Text(coupon.name).font(.title3.bold())
-                        Text(coupon.typeText)
-                            .font(.caption.bold())
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(Color.orange.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.orange)
                     }
                     if !coupon.desc.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
@@ -283,17 +462,13 @@ struct CouponDetailView: View {
                     if !coupon.statusText.isEmpty && coupon.statusText != "请求成功" {
                         Text(coupon.statusText).foregroundStyle(.secondary)
                     }
-                    if coupon.typeText == "外卖券" && store.selectedAddress == nil {
-                        Text("还没选配送地址，点使用后在点餐页选外卖和地址。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
                 }
                 .padding()
             }
             Button {
                 useCoupon()
             } label: {
-                Text(useTitle).bold().frame(maxWidth: .infinity)
+                Text("去使用").bold().frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .tint(Color(red: 1, green: 0.78, blue: 0))
