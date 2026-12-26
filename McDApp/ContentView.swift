@@ -101,6 +101,7 @@ final class AppStore: ObservableObject {
     @Published var orders: [JSONValue] = []
     @Published var selectedTab = 0
     @Published var isDelivery = false
+    @Published var creatingOrder = false
     @Published var addresses: [DeliveryAddress] = []
     @Published var selectedAddress: DeliveryAddress?
     var pickupStore: Store?
@@ -432,7 +433,13 @@ final class AppStore: ObservableObject {
     }
 
     func createOrder() {
+        if creatingOrder {
+            errorText = "正在创建订单，请勿重复点击"
+            return
+        }
+        creatingOrder = true
         run {
+            defer { self.creatingOrder = false }
             let calc = try await self.client.callTool(token: self.token, name: "calculate-price", arguments: self.orderArgs())
             self.applyTakeWays(calc)
             var args = self.orderArgs()
@@ -1080,8 +1087,17 @@ struct CartView: View {
                 Section {
                     Button("算价") { store.calculate() }
                         .disabled(store.cartItems.isEmpty)
-                    Button("确认下单") { store.createOrder() }
-                        .disabled(store.cartItems.isEmpty)
+                    Button {
+                        store.createOrder()
+                    } label: {
+                        if store.creatingOrder {
+                            HStack { ProgressView(); Text("处理中…") }
+                        } else {
+                            Text("确认下单")
+                        }
+                    }
+                    .disabled(store.cartItems.isEmpty)
+                    .opacity(store.creatingOrder ? 0.6 : 1)
                 }
                 if store.payURL != nil {
                     Section("付款") {
