@@ -18,6 +18,7 @@ struct OrderInfo {
     let status: String
     let createTime: String
     let isDelivery: Bool
+    let deliveryStatus: String
     let amount: Double?
     let products: [OrderProduct]
     var totalCount: Int { products.reduce(0) { $0 + $1.quantity } }
@@ -111,6 +112,35 @@ func parseOrderProducts(_ d: JSONValue) -> [OrderProduct] {
     }
 }
 
+
+func deliveryNested(_ d: JSONValue) -> [JSONValue] {
+    var out = [d]
+    for key in ["delivery", "deliveryInfo", "deliveryOrder", "logistics", "logisticsInfo",
+                "rider", "riderInfo", "courier", "shipping", "shippingInfo"] {
+        if let v = d.dict[key], !v.dict.isEmpty { out.append(v) }
+    }
+    return out
+}
+
+func deliveryFieldText(_ d: JSONValue, _ keys: [String]) -> String {
+    for v in deliveryNested(d) {
+        let t = v.str(keys).trimmingCharacters(in: .whitespaces)
+        if !t.isEmpty && Double(t) == nil { return t }
+    }
+    return ""
+}
+
+func parseDeliveryStatus(_ d: JSONValue, fallback: String) -> String {
+    let t = deliveryFieldText(d, ["deliveryStatusName", "deliveryStatusText", "deliveryStateName",
+                                  "logisticsStatusName", "shippingStatusName", "deliverStatusName",
+                                  "deliveryStatusDesc", "statusDesc", "orderStatusDesc"])
+    if !t.isEmpty { return t }
+    let raw = deliveryFieldText(d, ["deliveryStatus", "deliveryState", "logisticsStatus",
+                                    "shippingStatus", "deliverStatus"])
+    if !raw.isEmpty { return raw }
+    return fallback
+}
+
 func parseOrder(_ item: JSONValue) -> OrderInfo {
     let d = item.dict["data"] ?? item
     let orderType = d.field(["orderType"])?.number
@@ -128,6 +158,7 @@ func parseOrder(_ item: JSONValue) -> OrderInfo {
         status: status,
         createTime: d.str(["createTime", "orderTime", "time", "createDate"]),
         isDelivery: orderType == 2 || beType == 2,
+        deliveryStatus: (orderType == 2 || beType == 2) ? parseDeliveryStatus(d, fallback: status) : "",
         amount: d.field(["realTotalAmount", "payAmount", "totalAmount", "amount"])?.number,
         products: parseOrderProducts(d)
     )
@@ -379,8 +410,9 @@ struct OrdersView: View {
                     .padding(.top, 4)
                 OrderTagView(order: order).padding(.top, 2)
                 Spacer()
-                if !order.status.isEmpty {
-                    Text(order.status).foregroundStyle(.secondary)
+                let cardStatus = order.isDelivery && !order.deliveryStatus.isEmpty ? order.deliveryStatus : order.status
+                if !cardStatus.isEmpty {
+                    Text(cardStatus).foregroundStyle(.secondary)
                 }
             }
             ForEach(Array(order.products.enumerated()), id: \.offset) { _, p in
@@ -529,6 +561,15 @@ struct OrderDetailView: View {
         let s = d.str(["storeName", "restaurantName"])
         return s.isEmpty ? order.storeName : s
     }
+    var deliveryStatus: String {
+        guard order.isDelivery else { return "" }
+        let t = parseDeliveryStatus(d, fallback: "")
+        return t.isEmpty ? order.deliveryStatus : t
+    }
+    var deliveryHeadline: String {
+        if !deliveryStatus.isEmpty { return deliveryStatus }
+        return status.isEmpty ? "麦乐送订单" : status
+    }
     var isCancelled: Bool { status.contains("已取消") || status.contains("取消") }
     var cancelReason: String {
         let r = d.str(["cancelReason", "cancelReasonName", "cancelDesc", "cancelDescription",
@@ -543,7 +584,13 @@ struct OrderDetailView: View {
             ("订单号", order.orderId),
             ("取餐方式", takeWay.isEmpty ? order.tagText : takeWay),
             ("门店地址", d.str(["storeAddress", "address"])),
-            ("支付方式", d.str(["payTypeName", "payMethodName", "paymentName"]))
+            ("支付方式", d.str(["payTypeName", "payMethodName", "paymentName"])),
+            ("配送状态", deliveryStatus),
+            ("配送地址", deliveryFieldText(d, ["deliveryAddress", "receiverAddress", "address", "detailAddress"])),
+            ("收货人", deliveryFieldText(d, ["receiverName", "consignee", "contactName", "receiver"])),
+            ("预计送达", deliveryFieldText(d, ["expectedDeliveryTime", "estimateDeliveryTime", "estimatedDeliveryTime",
+                                               "expectedArrivalTime", "promiseTime", "deliveryTime"])),
+            ("骑手", deliveryFieldText(d, ["riderName", "courierName", "deliverymanName"]))
         ]
         return fields.filter { !$0.1.isEmpty }
     }
@@ -560,6 +607,29 @@ struct OrderDetailView: View {
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: 170, minHeight: 150, alignment: .topLeading)
+                    .padding(.horizontal)
+                } else if order.isDelivery {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(deliveryHeadline)
+                                .font(.system(size: 34, weight: .bold))
+                            Text("麦乐送")
+                                .font(.caption2).bold()
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.red).foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                .padding(.top, 8)
+                        }
+                        if !status.isEmpty && status != deliveryHeadline {
+                            Label(status, systemImage: "bicycle")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Label("配送状态以餐厅更新为准，下拉或点刷新查看", systemImage: "bicycle")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                     .padding(.horizontal)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
@@ -580,9 +650,7 @@ struct OrderDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(maxWidth: order.isDelivery ? .infinity : 210,
-                           minHeight: order.isDelivery ? nil : 150,
-                           alignment: .topLeading)
+                    .frame(maxWidth: 210, minHeight: 150, alignment: .topLeading)
                     .padding(.horizontal)
                 }
 
