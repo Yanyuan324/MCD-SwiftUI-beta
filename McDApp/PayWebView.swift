@@ -69,7 +69,7 @@ struct PaySheetView: View {
                         .scaledToFit()
                         .frame(width: 260, height: 260)
                         .padding(16)
-                        .background(Color.white)
+                        .background(Design.card)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                         .shadow(radius: 4)
                 }
