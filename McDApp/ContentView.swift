@@ -159,6 +159,22 @@ final class AppStore: ObservableObject {
         token = UserDefaults.standard.string(forKey: "mcpToken") ?? ""
     }
 
+    func validateAndSaveToken(_ raw: String) async throws {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { throw MCPError.message("先填 Token") }
+        let probe = MCPClient()
+        let r = try await probe.callTool(token: t, name: "query-my-account", arguments: [:])
+        if case .bool(false) = r.dict["success"] ?? .null {
+            let msg = r.str(["message", "msg"])
+            throw MCPError.message(msg.isEmpty ? "Token 验证失败，检查一下再保存" : msg)
+        }
+        if let code = r.dict["code"]?.number, code != 200 {
+            let msg = r.str(["message", "msg"])
+            throw MCPError.message(msg.isEmpty ? "Token 验证失败（\(Int(code))）" : msg)
+        }
+        token = t
+    }
+
     var cartCount: Int { cartItems.reduce(0) { $0 + $1.quantity } }
     var cartTotal: Double { cartItems.reduce(0) { $0 + (($1.meal.price ?? 0) + $1.extraPrice) * Double($1.quantity) } }
     func plainQuantity(_ meal: Meal) -> Int {
@@ -842,6 +858,8 @@ struct TokenSetupView: View {
     @EnvironmentObject var store: AppStore
     @State private var draft = ""
     @State private var showToken = true
+    @State private var validating = false
+    @State private var errorText: String?
 
     private var trimmed: String {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -867,8 +885,24 @@ struct TokenSetupView: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
                     }
-                    Button("保存并开始使用") { store.token = trimmed }
-                        .disabled(trimmed.isEmpty)
+                    Button {
+                        validating = true
+                        errorText = nil
+                        Task {
+                            defer { validating = false }
+                            do { try await store.validateAndSaveToken(trimmed) }
+                            catch { errorText = error.localizedDescription }
+                        }
+                    } label: {
+                        HStack {
+                            if validating { ProgressView() }
+                            Text(validating ? "验证中…" : "保存并开始使用")
+                        }
+                    }
+                    .disabled(trimmed.isEmpty || validating)
+                    if let errorText {
+                        Text(errorText).font(.caption).foregroundStyle(.red)
+                    }
                 } header: {
                     Text("MCP Token")
                 } footer: {
@@ -1800,6 +1834,8 @@ struct SettingsView: View {
     @State private var cacheText = "无"
     @State private var checking = false
     @State private var showToken = true
+    @State private var validatingToken = false
+    @State private var tokenHint: String?
     @AppStorage("hideMascot") private var hideMascot = false
     @State private var qqHint: String?
     @AppStorage("defaultSigner") private var defaultSigner = ""
@@ -1929,9 +1965,32 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
                     }
-                    Button("保存") { store.token = draft.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    Text(store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "还没保存 Token" : "已保存，存在手机本地")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Button {
+                        validatingToken = true
+                        tokenHint = nil
+                        Task {
+                            defer { validatingToken = false }
+                            do {
+                                try await store.validateAndSaveToken(draft)
+                                tokenHint = "验证通过，已保存"
+                            } catch {
+                                tokenHint = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            if validatingToken { ProgressView() }
+                            Text(validatingToken ? "验证中…" : "保存")
+                        }
+                    }
+                    .disabled(validatingToken || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if let tokenHint {
+                        Text(tokenHint).font(.caption)
+                            .foregroundStyle(tokenHint.hasPrefix("验证通过") ? Color.secondary : Color.red)
+                    } else {
+                        Text(store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "还没保存 Token" : "已保存，存在手机本地")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 } header: {
                     Text("MCP Token")
                 } footer: {
