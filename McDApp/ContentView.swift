@@ -99,6 +99,7 @@ final class AppStore: ObservableObject {
     @Published var coupons: [JSONValue] = []
     @Published var account: JSONValue?
     @Published var orders: [JSONValue] = []
+    @Published var selectedTab = 0
 
     let client = MCPClient()
 
@@ -364,6 +365,27 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func reorder(_ order: OrderInfo) {
+        let items = order.products.filter { !$0.code.isEmpty }
+        guard !order.storeCode.isEmpty, !items.isEmpty else {
+            errorText = "这单没拿到餐品编码，没法再来一单，去点餐页手动选吧"
+            return
+        }
+        selectedStore = Store(id: order.storeCode, name: order.storeName, address: "",
+                              storeCode: order.storeCode, beCode: order.beCode, distance: nil)
+        cartItems = items.map { p in
+            CartItem(id: p.code,
+                     meal: Meal(id: p.code, code: p.code, name: p.name, price: p.price,
+                                image: p.image, category: ""),
+                     quantity: p.quantity, roundList: nil,
+                     specText: p.comboLines.joined(separator: "、"), extraPrice: 0)
+        }
+        priceText = nil
+        payURL = nil
+        loadMenu()
+        selectedTab = 1
+    }
+
     func loadMine() {
         run {
             let c = try await self.client.callTool(token: self.token, name: "query-my-coupons", arguments: [:])
@@ -406,16 +428,20 @@ final class AppStore: ObservableObject {
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
     var body: some View {
-        TabView {
+        TabView(selection: $store.selectedTab) {
             OrderView()
                 .tabItem { Label("点餐", systemImage: "bag") }
+                .tag(0)
             CartView()
                 .tabItem { Label("购物车", systemImage: "cart") }
                 .badge(store.cartCount)
+                .tag(1)
             MineView()
                 .tabItem { Label("我的", systemImage: "person") }
+                .tag(2)
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }
+                .tag(3)
         }
         .overlay {
             if store.busy { ProgressView().scaleEffect(1.4) }
@@ -928,19 +954,11 @@ struct MineView: View {
                         }
                     }
                 }
-                Section("历史订单") {
-                    ForEach(Array(store.orders.enumerated()), id: \.offset) { _, item in
-                        NavigationLink {
-                            OrderDetailView(item: item)
-                        } label: {
-                            VStack(alignment: .leading) {
-                                let title = item.str(["storeName", "name"])
-                                Text(title.isEmpty ? "订单" : title)
-                                let sub = [item.str(["orderTime", "createTime", "time"]), item.str(["statusName", "status", "orderStatus"])]
-                                    .filter { !$0.isEmpty }.joined(separator: " · ")
-                                if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
-                            }
-                        }
+                Section {
+                    NavigationLink {
+                        OrdersView()
+                    } label: {
+                        Label("我的订单", systemImage: "list.bullet.rectangle")
                     }
                 }
             }
@@ -1041,70 +1059,3 @@ struct ShareItem: Identifiable {
 }
 
 
-struct OrderDetailView: View {
-    @EnvironmentObject var store: AppStore
-    let item: JSONValue
-    @State private var detail: JSONValue?
-    @State private var loading = false
-
-    var source: JSONValue { detail ?? item }
-
-    var rows: [(String, String)] {
-        let d = source.dict["data"] ?? source
-        let fields: [(String, [String])] = [
-            ("门店", ["storeName"]),
-            ("下单时间", ["orderTime", "createTime", "time"]),
-            ("状态", ["statusName", "status", "orderStatus"]),
-            ("订单号", ["orderNo", "orderId", "orderCode"]),
-            ("取餐号", ["pickupCode", "takeMealCode", "mealCode", "pickCode"]),
-            ("实付金额", ["realTotalAmount", "payAmount", "totalAmount", "amount"]),
-            ("就餐方式", ["orderTypeName", "diningType", "takeWayName"])
-        ]
-        return fields.compactMap { label, keys in
-            let v = d.str(keys)
-            return v.isEmpty ? nil : (label, v)
-        }
-    }
-
-    var mealLines: [String] {
-        let d = source.dict["data"] ?? source
-        var lines: [String] = []
-        for arr in findArrays(d) {
-            for it in arr {
-                let name = it.str(["productName", "mealName", "name"])
-                if name.isEmpty { continue }
-                let qty = it.str(["quantity", "count", "num"])
-                lines.append(qty.isEmpty ? name : "\(name) ×\(qty)")
-            }
-            if !lines.isEmpty { break }
-        }
-        return lines
-    }
-
-    var body: some View {
-        List {
-            Section("订单信息") {
-                ForEach(rows, id: \.0) { label, value in
-                    LabeledContent(label, value: value)
-                }
-                if rows.isEmpty { Text("暂无详情").foregroundStyle(.secondary) }
-            }
-            if !mealLines.isEmpty {
-                Section("餐品") {
-                    ForEach(mealLines, id: \.self) { Text($0) }
-                }
-            }
-            if loading { ProgressView() }
-        }
-        .navigationTitle("订单详情")
-        .task {
-            let orderId = item.str(["orderId", "orderNo", "orderCode"])
-            guard !orderId.isEmpty, detail == nil else { return }
-            loading = true
-            detail = try? await store.client.callTool(token: store.token, name: "query-order", arguments: [
-                "orderId": .string(orderId)
-            ])
-            loading = false
-        }
-    }
-}
