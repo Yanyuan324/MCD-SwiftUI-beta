@@ -133,10 +133,41 @@ func findImageURL(_ value: JSONValue, depth: Int = 0) -> String {
     return candidates.sorted { ($0.score, $0.depth) < ($1.score, $1.depth) }.first?.url ?? ""
 }
 
-func cachedMealImage(code: String) -> String {
-    guard !code.isEmpty else { return "" }
-    let cache = UserDefaults.standard.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
-    return cache[code] ?? ""
+func cachedMealImage(code: String, name: String = "") -> String {
+    let defaults = UserDefaults.standard
+    if !code.isEmpty {
+        let cache = defaults.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
+        if let img = cache[code], !img.isEmpty { return img }
+    }
+    if !name.isEmpty {
+        let cache = defaults.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
+        if let img = cache[name], !img.isEmpty { return img }
+    }
+    return ""
+}
+
+// 参考餐厅图库：商品最齐全的餐厅多时段菜单攒的 code/name -> 预览图，当前餐厅匹配不到时借图
+func referenceMealImageCache() -> (byCode: [String: String], byName: [String: String]) {
+    let defaults = UserDefaults.standard
+    return (defaults.dictionary(forKey: "referenceMealImageCodeCacheV1") as? [String: String] ?? [:],
+            defaults.dictionary(forKey: "referenceMealImageNameCacheV1") as? [String: String] ?? [:])
+}
+
+func referenceMealImage(code: String = "", name: String = "") -> String {
+    let cache = referenceMealImageCache()
+    if !code.isEmpty, let img = cache.byCode[code], !img.isEmpty { return img }
+    if !name.isEmpty, let img = cache.byName[name], !img.isEmpty { return img }
+    return ""
+}
+
+// exact 对应才借：派用内置抠图，其次本地 exact 缓存，再参考餐厅图库（按编码、按全名）
+func exactMealImage(code: String = "", name: String = "") -> String {
+    if name.contains("香芋派") { return "asset:TaroPie" }
+    if name.contains("菠萝派") { return "asset:PineapplePie" }
+    if name.contains("红豆") && name.contains("派") { return "asset:RedBeanPie" }
+    let cached = cachedMealImage(code: code, name: name)
+    if !cached.isEmpty { return cached }
+    return referenceMealImage(code: code, name: name)
 }
 
 func parseOrderProducts(_ d: JSONValue) -> [OrderProduct] {
@@ -164,7 +195,7 @@ func parseOrderProducts(_ d: JSONValue) -> [OrderProduct] {
             image: {
                 let direct = findImageURL(item)
                 if !direct.isEmpty { return direct }
-                return cachedMealImage(code: item.str(["productCode", "code", "mealCode"]))
+                return exactMealImage(code: item.str(["productCode", "code", "mealCode"]), name: name)
             }(),
             comboLines: lines
         )
