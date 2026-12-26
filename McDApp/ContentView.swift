@@ -3401,6 +3401,43 @@ struct ContentView: View {
     @State private var showUpdateSignerChoice = false
     @State private var updateShareURL: URL?
 
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    @ViewBuilder
+    private var padBottomTabBar: some View {
+        if isPad {
+            VStack(spacing: 0) {
+                Divider()
+                HStack(spacing: 0) {
+                    padTabButton(tab: 0, title: "点餐", systemImage: "bag")
+                    padTabButton(tab: 1, title: "我的", systemImage: "person")
+                }
+                .frame(height: 56)
+            }
+            .background(Color(.systemBackground).ignoresSafeArea(edges: .bottom))
+        }
+    }
+
+    private func padTabButton(tab: Int, title: String, systemImage: String) -> some View {
+        Button {
+            store.noteTabTap(tab)
+            store.selectedTab = tab
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 22))
+                Text(title)
+                    .font(.caption)
+            }
+            .foregroundStyle(store.selectedTab == tab ? Design.brandRed : Color.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(store.selectedTab == tab ? .isSelected : [])
+    }
+
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5"
     }
@@ -3488,10 +3525,16 @@ struct ContentView: View {
             OrderView()
                 .tabItem { Label("点餐", systemImage: "bag") }
                 .tag(0)
+                .toolbar(isPad ? .hidden : .visible, for: .tabBar)
             MineView()
                 .id(store.mineResetToken)
                 .tabItem { Label("我的", systemImage: "person") }
                 .tag(1)
+                .toolbar(isPad ? .hidden : .visible, for: .tabBar)
+        }
+        .toolbar(isPad ? .hidden : .visible, for: .tabBar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            padBottomTabBar
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
