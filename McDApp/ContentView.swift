@@ -166,12 +166,40 @@ final class AppStore: ObservableObject {
     func hideAddress(_ id: String) {
         var h = hiddenAddressIDs; h.insert(id); hiddenAddressIDs = h
         addresses = allAddresses.filter { !h.contains($0.id) }
+        if selectedAddress?.id == id { clearPersistedDeliveryAddress() }
     }
     func restoreAddress(_ id: String) {
         var h = hiddenAddressIDs; h.remove(id); hiddenAddressIDs = h
         addresses = allAddresses.filter { !h.contains($0.id) }
     }
     @Published var selectedAddress: DeliveryAddress?
+    @Published var matchedDeliveryAddressIDs: [String]?
+    var persistedDeliveryStoreCode: String? {
+        get { UserDefaults.standard.string(forKey: "deliveryAddressStoreCodeV1") }
+        set {
+            if let newValue { UserDefaults.standard.set(newValue, forKey: "deliveryAddressStoreCodeV1") }
+            else { UserDefaults.standard.removeObject(forKey: "deliveryAddressStoreCodeV1") }
+        }
+    }
+    func persistDeliveryAddress(_ addr: DeliveryAddress?, storeCode: String?) {
+        if let addr, let data = try? JSONEncoder().encode(addr) {
+            UserDefaults.standard.set(data, forKey: "deliveryAddressCacheV1")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "deliveryAddressCacheV1")
+        }
+        persistedDeliveryStoreCode = storeCode
+    }
+    func clearPersistedDeliveryAddress() {
+        selectedAddress = nil
+        matchedDeliveryAddressIDs = nil
+        persistDeliveryAddress(nil, storeCode: nil)
+    }
+    // 更换堂食餐厅后，之前匹配的配送地址作废，下次切外卖重新匹配
+    func notePickupStoreChanged(to storeCode: String) {
+        if let base = persistedDeliveryStoreCode, base != storeCode {
+            clearPersistedDeliveryAddress()
+        }
+    }
     @Published var mealSpecCache: [String: Bool] = [:]
     @Published var checkingSpecCodes: Set<String> = []
     var mealRoundsCache: [String: [JSONValue]] = [:]
@@ -187,6 +215,9 @@ final class AppStore: ObservableObject {
         token = UserDefaults.standard.string(forKey: "mcpToken") ?? ""
         pickupCartItems = Self.cachedCart(key: "pickupCartCacheV1")
         deliveryCartItems = Self.cachedCart(key: "deliveryCartCacheV1")
+        if let data = UserDefaults.standard.data(forKey: "deliveryAddressCacheV1") {
+            selectedAddress = try? JSONDecoder().decode(DeliveryAddress.self, from: data)
+        }
     }
 
     static func cachedCart(key: String) -> [CartItem] {
@@ -375,6 +406,7 @@ final class AppStore: ObservableObject {
                 if let previous = selectedStore, previous.id != first.id {
                     cartItems = []
                 }
+                notePickupStoreChanged(to: first.storeCode)
                 selectedStore = first
                 loadMenu()
                 return true
@@ -449,22 +481,30 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func selectDeliveryAddress(_ addr: DeliveryAddress) async -> Bool {
+    func deliveryStores(for addr: DeliveryAddress) async throws -> [Store] {
+        let r = try await client.callTool(token: token, name: "delivery-query-stores", arguments: [
+            "addressId": .string(addr.id),
+            "beType": .number(2)
+        ])
+        return Self.parseStores(r)
+    }
+
+    func selectDeliveryAddress(_ addr: DeliveryAddress, preferredStoreCode: String? = nil) async -> Bool {
         busy = true
         defer { busy = false }
         do {
-            let r = try await client.callTool(token: token, name: "delivery-query-stores", arguments: [
-                "addressId": .string(addr.id),
-                "beType": .number(2)
-            ])
-            let found = Self.parseStores(r)
-            guard let first = found.first else {
+            let found = try await deliveryStores(for: addr)
+            let preferred = preferredStoreCode ?? (isDelivery ? persistedDeliveryStoreCode : selectedStore?.storeCode)
+            guard let first = found.first(where: { $0.storeCode == preferred }) ?? found.first else {
                 errorText = "这个地址没有可配送的餐厅，换个地址试试"
                 return false
             }
             let wasDelivery = isDelivery
             if !isDelivery { pickupStore = selectedStore }
             selectedAddress = addr
+            matchedDeliveryAddressIDs = nil
+            // 记住这个地址是配哪家堂食餐厅的，退出重进还用它；换餐厅才作废
+            persistDeliveryAddress(addr, storeCode: preferred ?? first.storeCode)
             selectedStore = first
             isDelivery = true
             if wasDelivery { cartItems = [] }
@@ -479,6 +519,46 @@ final class AppStore: ObservableObject {
         }
     }
 
+
+    // 堂食切外卖：自动匹配当前餐厅可配送的地址；只有一个可用就直接用，
+    // 多个可用把列表收窄到这几个让用户选；没有可用返回 false 走手动选。
+    func autoSelectDeliveryAddress() async -> Bool {
+        guard let current = selectedStore else { return false }
+        // 之前配好的地址（退出重进恢复的也算）且餐厅没换，直接用
+        if let addr = selectedAddress, persistedDeliveryStoreCode == current.storeCode,
+           !hiddenAddressIDs.contains(addr.id) {
+            if await selectDeliveryAddress(addr, preferredStoreCode: current.storeCode) {
+                return true
+            }
+            clearPersistedDeliveryAddress()
+            errorText = nil
+        }
+        busy = true
+        await loadAddresses()
+        busy = false
+        // 先按距离粗筛（5 公里内或没坐标的），再逐个问麦当劳当前餐厅能不能送
+        let candidates = addresses.filter { addr in
+            guard let lat = addr.latitude, let lng = addr.longitude, lat != 0, lng != 0,
+                  let slat = current.latitude, let slng = current.longitude, slat != 0, slng != 0
+            else { return true }
+            return CLLocation(latitude: slat, longitude: slng)
+                .distance(from: CLLocation(latitude: lat, longitude: lng)) <= 5000
+        }
+        var matched: [DeliveryAddress] = []
+        busy = true
+        for addr in candidates {
+            if let stores = try? await deliveryStores(for: addr),
+               stores.contains(where: { $0.storeCode == current.storeCode }) {
+                matched.append(addr)
+            }
+        }
+        busy = false
+        if matched.count == 1, let only = matched.first {
+            return await selectDeliveryAddress(only, preferredStoreCode: current.storeCode)
+        }
+        matchedDeliveryAddressIDs = matched.count > 1 ? matched.map { $0.id } : nil
+        return false
+    }
 
     func mappedModification(_ payload: JSONValue?, hint: String, to mod: JSONValue)
         -> (payload: JSONValue?, text: String, extra: Double) {
@@ -1119,6 +1199,7 @@ final class AppStore: ObservableObject {
             errorText = "这单没拿到餐品编码，没法再来一单，去点餐页手动选吧"
             return
         }
+        notePickupStoreChanged(to: order.storeCode)
         selectedStore = Store(id: order.storeCode, name: order.storeName, address: "",
                               storeCode: order.storeCode, beCode: order.beCode, distance: nil)
         cartItems = items.map { p in
@@ -1674,6 +1755,7 @@ struct StorePickerView: View {
                     Section("附近餐厅") {
                         ForEach(store.stores) { s in
                             Button {
+                                store.notePickupStoreChanged(to: s.storeCode)
                                 store.selectedStore = s
                                 store.cartItems = []
                                 store.loadMenu()
@@ -1726,6 +1808,7 @@ struct SearchStoresView: View {
                 Section("餐厅") {
                     ForEach(store.stores) { s in
                         Button {
+                            store.notePickupStoreChanged(to: s.storeCode)
                             store.selectedStore = s
                             store.cartItems = []
                             store.loadMenu()
@@ -2040,10 +2123,10 @@ struct MenuView: View {
                 get: { store.isDelivery },
                 set: { delivery in
                     if delivery {
-                        if let addr = store.selectedAddress {
-                            Task { _ = await store.selectDeliveryAddress(addr) }
-                        } else {
-                            showAddress = true
+                        Task {
+                            if !(await store.autoSelectDeliveryAddress()) {
+                                showAddress = true
+                            }
                         }
                     } else if store.isDelivery {
                         store.switchToPickup()
@@ -2057,7 +2140,7 @@ struct MenuView: View {
             .padding(.horizontal)
             .padding(.bottom, 8)
             if store.isDelivery {
-                Button { showAddress = true } label: {
+                Button { store.matchedDeliveryAddressIDs = nil; showAddress = true } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "mappin.and.ellipse").foregroundStyle(.orange)
                         Text(store.selectedAddress?.fullAddress ?? "选配送地址")
@@ -3343,7 +3426,7 @@ struct CartView: View {
                         if let s = store.selectedStore {
                             Text("配送餐厅：\(s.name)").font(.caption).foregroundStyle(.secondary)
                         }
-                        Button("改配送地址") { showAddress = true }
+                        Button("改配送地址") { store.matchedDeliveryAddressIDs = nil; showAddress = true }
                     }
                 } else {
                 Section("取餐方式") {
