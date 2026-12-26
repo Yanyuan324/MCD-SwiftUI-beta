@@ -1677,10 +1677,12 @@ struct SearchMealsView: View {
                                 HStack(alignment: .bottom, spacing: 6) {
                                     if let price = meal.price {
                                         Text(formatPrice(price))
-                                            .font(.title3).fontWeight(.bold).foregroundStyle(.primary)
-                                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                            .font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
+                                            .lineLimit(1).minimumScaleFactor(0.75).allowsTightening(true)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .layoutPriority(2)
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 4)
                                     if store.plainQuantity(meal) > 0 {
                                         HStack(spacing: 10) {
                                             Button {
@@ -1708,15 +1710,19 @@ struct SearchMealsView: View {
                                             } else {
                                                 Text(store.mealSpecCache[meal.code] == false ? "加入" : "选规格")
                                                     .font(.subheadline).fontWeight(.medium)
-                                                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                                    .lineLimit(1).minimumScaleFactor(0.9)
+                                                    .fixedSize(horizontal: true, vertical: false)
                                                     .foregroundStyle(.black)
-                                                    .padding(.horizontal, 14).padding(.vertical, 6)
+                                                    .padding(.horizontal, 12).padding(.vertical, 6)
+                                                    .frame(minWidth: 68)
                                             }
                                         }
                                         .background(Color.yellow)
                                         .clipShape(Capsule())
                                         .buttonStyle(PressScaleButtonStyle())
                                         .disabled(store.checkingSpecCodes.contains(meal.code))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .layoutPriority(2)
                                     }
                                 }
                             }
@@ -1894,10 +1900,12 @@ struct MenuView: View {
                                 HStack(alignment: .bottom, spacing: 6) {
                                     if let price = meal.price {
                                         Text(formatPrice(price))
-                                            .font(.title3).fontWeight(.bold).foregroundStyle(.primary)
-                                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                            .font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
+                                            .lineLimit(1).minimumScaleFactor(0.75).allowsTightening(true)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .layoutPriority(2)
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 4)
                                     if store.plainQuantity(meal) > 0 {
                                         HStack(spacing: 10) {
                                             Button {
@@ -1927,15 +1935,19 @@ struct MenuView: View {
                                             } else {
                                                 Text(store.mealSpecCache[meal.code] == false ? "加入" : "选规格")
                                                     .font(.subheadline).fontWeight(.medium)
-                                                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                                    .lineLimit(1).minimumScaleFactor(0.9)
+                                                    .fixedSize(horizontal: true, vertical: false)
                                                     .foregroundStyle(.black)
-                                                    .padding(.horizontal, 14).padding(.vertical, 6)
+                                                    .padding(.horizontal, 12).padding(.vertical, 6)
+                                                    .frame(minWidth: 68)
                                             }
                                         }
                                         .background(Color.yellow)
                                         .clipShape(Capsule())
                                         .buttonStyle(PressScaleButtonStyle())
                                         .disabled(store.checkingSpecCodes.contains(meal.code))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .layoutPriority(2)
                                     }
                                 }
                             }
