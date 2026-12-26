@@ -1100,14 +1100,15 @@ struct MenuView: View {
                     }
                     Spacer()
                     HStack(spacing: 10) {
-                        Button {
-                            store.setPlainQuantity(meal, max(0, store.plainQuantity(meal) - 1))
-                        } label: {
-                            Image(systemName: "minus.circle").font(.title3)
+                        if store.plainQuantity(meal) > 0 {
+                            Button {
+                                store.setPlainQuantity(meal, max(0, store.plainQuantity(meal) - 1))
+                            } label: {
+                                Image(systemName: "minus.circle").font(.title3)
+                            }
+                            .buttonStyle(.plain)
+                            Text("\(store.plainQuantity(meal))").frame(minWidth: 18)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(store.plainQuantity(meal) == 0)
-                        Text("\(store.plainQuantity(meal))").frame(minWidth: 18)
                         Button { tapPlus(meal) } label: {
                             if store.checkingSpecCodes.contains(meal.code) {
                                 ProgressView().frame(width: 22, height: 22)
