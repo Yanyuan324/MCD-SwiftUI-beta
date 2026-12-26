@@ -748,6 +748,67 @@ final class AppStore: ObservableObject {
         return findArrays(o).max(by: { $0.count < $1.count }) ?? []
     }
 
+    func menuImage(forCoupon name: String, desc: String = "") -> String {
+        var candidates: [(String, String)] = meals.filter { !$0.image.isEmpty }
+            .map { ($0.name, normalizeImageURL($0.image)) }
+        let nameCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
+        for (n, img) in nameCache where !img.isEmpty && !candidates.contains(where: { $0.0 == n }) {
+            candidates.append((n, img))
+        }
+        guard !candidates.isEmpty else { return "" }
+        func clean(_ raw: String) -> String {
+            var core = raw
+            for (from, to) in [("无糖可口可乐", "可乐"), ("可口可乐", "可乐"), ("零度可乐", "可乐")] {
+                core = core.replacingOccurrences(of: from, with: to)
+            }
+            for token in ["买一送一", "买一赠一", "第二件半价", "第二份半价", "半价",
+                          "兑换券", "优惠券", "立减券", "到店券", "外卖券", "通用券",
+                          "麦乐送", "到店", "堂食", "外卖", "自取", "立减", "满减",
+                          "免费", "专享", "会员", "活动", "限时", "超大杯", "特大杯",
+                          "大杯", "中杯", "小杯", "大份", "中份", "小份", "标准杯",
+                          "券", "满", "减", "赠", "送", "享", "元", "折",
+                          "大", "中", "小"] {
+                core = core.replacingOccurrences(of: token, with: "")
+            }
+            return core.filter { !$0.isWhitespace && !$0.isNumber && !"()（）【】-·/¥￥.,，。:：;；!！?？".contains($0) }
+        }
+        let generic: Set<String> = ["汉堡", "套餐", "饮料", "小食", "甜品", "咖啡", "餐品", "食品"]
+        func match(_ text: String) -> String {
+            let target = clean(text)
+            guard target.count >= 2, !generic.contains(target) else { return "" }
+            let scored = candidates.compactMap { pair -> (Int, Int, String)? in
+                let candidate = clean(pair.0)
+                guard candidate.count >= 2, !generic.contains(candidate) else { return nil }
+                if candidate == target { return (1000 + candidate.count, candidate.count, pair.1) }
+                if target.contains(candidate) { return (500 + candidate.count, candidate.count, pair.1) }
+                if candidate.contains(target) { return (target.count, candidate.count, pair.1) }
+                return nil
+            }
+            return scored.sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }.first?.2 ?? ""
+        }
+        let byName = match(name)
+        return byName.isEmpty ? match(desc) : byName
+    }
+
+    func claimAllCoupons() async -> String {
+        do {
+            let r = try await client.callTool(token: token, name: "auto-bind-coupons", arguments: [:])
+            let d = r.dict["data"] ?? r
+            let msg = d.str(["message", "msg"]).isEmpty ? r.str(["message", "msg"]) : d.str(["message", "msg"])
+            if case .bool(false) = r.dict["success"] ?? .null {
+                return msg.isEmpty ? "领券失败" : "领券失败：\(msg)"
+            }
+            let count = Self.findField(d, keys: ["bindCount", "successCount", "count", "couponCount", "total"])
+            if !count.isEmpty && count != "0" {
+                return "领券完成，领到 \(count) 张"
+            }
+            if !msg.isEmpty && msg != "请求成功" { return msg }
+            return "领券完成，可领的都领了"
+        } catch {
+            return "领券失败：\(error.localizedDescription)"
+        }
+    }
+
     func autoClaimCouponsIfEnabled() {
         guard !didAutoClaim else { return }
         let enabled = UserDefaults.standard.object(forKey: "autoClaimCoupons") as? Bool ?? true
@@ -764,6 +825,8 @@ final class AppStore: ObservableObject {
             let d = r.dict["data"] ?? r
             let countText = Self.findField(d, keys: ["bindCount", "successCount", "couponCount", "count", "total"])
             let count = Int(countText) ?? 0
+            let showTip = UserDefaults.standard.object(forKey: "autoClaimTip") as? Bool ?? true
+            guard showTip else { return }
             if count > 0 {
                 autoClaimText = "自动领券：领到 \(count) 张优惠券"
                 return
@@ -2453,11 +2516,6 @@ struct MineView: View {
                 }
                 Section {
                     NavigationLink {
-                        ActivityView()
-                    } label: {
-                        Label("活动", systemImage: "gift")
-                    }
-                    NavigationLink {
                         MyCouponsView()
                     } label: {
                         Label("我的优惠券", systemImage: "ticket")
@@ -2547,6 +2605,9 @@ struct SettingsView: View {
     @State private var tokenHint: String?
     @AppStorage("hideMascot") private var hideMascot = false
     @AppStorage("autoClaimCoupons") private var autoClaimCoupons = true
+    @AppStorage("autoClaimTip") private var autoClaimTip = true
+    @State private var claimingCoupons = false
+    @State private var claimResultText: String?
     @State private var qqHint: String?
     @AppStorage("defaultSigner") private var defaultSigner = ""
     @State private var pendingIPA: String?
@@ -2709,8 +2770,28 @@ struct SettingsView: View {
                 Section("显示") {
                     Toggle("关闭看板娘显示", isOn: $hideMascot)
                 }
-                Section("领券") {
+                Section("领券助手") {
                     Toggle("打开 App 自动领券", isOn: $autoClaimCoupons)
+                    Toggle("领到优惠券时提示", isOn: $autoClaimTip)
+                        .disabled(!autoClaimCoupons)
+                    Button {
+                        claimingCoupons = true
+                        Task {
+                            claimResultText = await store.claimAllCoupons()
+                            claimingCoupons = false
+                        }
+                    } label: {
+                        HStack {
+                            if claimingCoupons { ProgressView() }
+                            Text(claimingCoupons ? "领券中…" : "一键领全部优惠券")
+                        }
+                    }
+                    .disabled(claimingCoupons)
+                    NavigationLink {
+                        CouponAssistantView()
+                    } label: {
+                        Label("可领优惠券", systemImage: "ticket")
+                    }
                 }
                 Section("版本") {
                     Text("当前版本 \(currentVersion)")
@@ -2755,6 +2836,14 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .alert("领券结果", isPresented: Binding(
+                get: { claimResultText != nil },
+                set: { if !$0 { claimResultText = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(claimResultText ?? "")
+            }
             .confirmationDialog("选个签名软件打开新版", isPresented: $showSignerChoice, titleVisibility: .visible) {
                 ForEach(installedSigners) { signer in
                     Button(signer.name) {
