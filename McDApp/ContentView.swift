@@ -607,11 +607,11 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func cancelOrder(orderId: String) async -> Bool {
+    func cancelOrder(orderId: String, reasonCode: Int) async -> Bool {
         do {
             let r = try await client.callTool(token: token, name: "cancel-order",
                                               arguments: ["orderId": .string(orderId),
-                                                          "cancelReasonCode": .number(1)])
+                                                          "cancelReasonCode": .number(Double(reasonCode))])
             let msg = r.str(["message"])
             if r.dict["success"]?.text == "否" || (!msg.isEmpty && msg != "请求成功" && r.dict["data"] == nil) {
                 errorText = "取消失败：\(msg.isEmpty ? "接口没返回原因" : msg)"
