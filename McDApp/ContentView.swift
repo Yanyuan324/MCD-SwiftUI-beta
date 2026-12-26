@@ -460,57 +460,116 @@ struct ContentView: View {
 struct OrderView: View {
     @EnvironmentObject var store: AppStore
     @StateObject private var locationManager = LocationManager()
-    @State private var showMenu = false
     @State private var locating = false
+    @State private var attempted = false
+    @State private var showPicker = false
 
     func locate() {
         locating = true
         Task {
             defer { locating = false }
             if let loc = await locationManager.requestOnce() {
-                if await store.searchNearby(location: loc, autoSelect: true) {
-                    showMenu = true
-                }
+                _ = await store.searchNearby(location: loc, autoSelect: true)
             } else {
-                store.errorText = locationManager.denied ? "定位权限没开，去系统设置里打开，或点右上角放大镜手动搜" : "定位失败，点右上角放大镜手动搜"
+                store.errorText = locationManager.denied ? "定位权限没开，去系统设置里打开，或手动搜索餐厅" : "定位失败，手动搜索餐厅吧"
             }
         }
     }
 
-    func pick(_ s: Store) {
-        store.selectedStore = s
-        store.cartItems = []
-        store.loadMenu()
-        showMenu = true
+    var body: some View {
+        NavigationStack {
+            Group {
+                if store.selectedStore != nil {
+                    MenuView(onSwitch: { showPicker = true })
+                } else if store.token.isEmpty {
+                    VStack(spacing: 16) {
+                        Image(systemName: "key").font(.largeTitle).foregroundStyle(.orange)
+                        Text("先去设置页填 MCP Token").font(.headline)
+                        Button("去设置") { store.selectedTab = 3 }
+                            .buttonStyle(.borderedProminent).tint(.orange)
+                    }
+                } else {
+                    VStack(spacing: 16) {
+                        if locating || !attempted {
+                            ProgressView().scaleEffect(1.4)
+                            Text("正在定位最近的餐厅…").foregroundStyle(.secondary)
+                        } else {
+                            Image(systemName: "location.slash").font(.largeTitle).foregroundStyle(.orange)
+                            Text("没定位到餐厅").font(.headline)
+                            Button("重新获取定位") { locate() }
+                                .buttonStyle(.borderedProminent).tint(.orange)
+                                .disabled(locating)
+                            NavigationLink {
+                                SearchStoresView()
+                            } label: {
+                                Label("手动搜索餐厅", systemImage: "magnifyingglass")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding()
+                }
+            }
+            .toolbar {
+                NavigationLink {
+                    SearchStoresView()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+            }
+            .sheet(isPresented: $showPicker) {
+                StorePickerView(locationManager: locationManager)
+            }
+            .task {
+                guard !attempted, store.selectedStore == nil, !store.token.isEmpty else { return }
+                attempted = true
+                locate()
+            }
+        }
     }
+}
+
+struct StorePickerView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
+    @ObservedObject var locationManager: LocationManager
+    @State private var locating = false
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    Button { locate() } label: {
-                        Label(locating ? "定位中…" : "获取定位", systemImage: "location")
-                    }
-                    .disabled(locating)
-                    if let s = store.selectedStore {
-                        Button { showMenu = true } label: {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text("当前餐厅：\(s.name)").foregroundStyle(.primary)
-                                    if !s.distanceText.isEmpty {
-                                        Text(s.distanceText).font(.caption).foregroundStyle(.orange)
-                                    }
+                    Button {
+                        locating = true
+                        Task {
+                            defer { locating = false }
+                            if let loc = await locationManager.requestOnce() {
+                                if await store.searchNearby(location: loc, autoSelect: true) {
+                                    dismiss()
                                 }
-                                Spacer()
-                                Text("去点餐").foregroundStyle(.orange)
+                            } else {
+                                store.errorText = "定位失败，手动搜索餐厅吧"
                             }
                         }
+                    } label: {
+                        Label(locating ? "定位中…" : "获取定位，选最近餐厅", systemImage: "location")
+                    }
+                    .disabled(locating)
+                    NavigationLink {
+                        SearchStoresView()
+                    } label: {
+                        Label("搜索餐厅", systemImage: "magnifyingglass")
                     }
                 }
                 if !store.stores.isEmpty {
                     Section("附近餐厅") {
                         ForEach(store.stores) { s in
-                            Button { pick(s) } label: {
+                            Button {
+                                store.selectedStore = s
+                                store.cartItems = []
+                                store.loadMenu()
+                                dismiss()
+                            } label: {
                                 HStack {
                                     VStack(alignment: .leading) {
                                         Text(s.name).foregroundStyle(.primary)
@@ -531,17 +590,12 @@ struct OrderView: View {
                     }
                 }
             }
-            .navigationTitle("麦当劳")
+            .navigationTitle("切换餐厅")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                NavigationLink {
-                    SearchStoresView(showMenu: $showMenu)
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                }
+                Button("关闭") { dismiss() }
             }
-            .navigationDestination(isPresented: $showMenu) {
-                MenuView()
-            }
+            .onChange(of: store.selectedStore?.id) { _, _ in dismiss() }
         }
     }
 }
@@ -549,7 +603,6 @@ struct OrderView: View {
 struct SearchStoresView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
-    @Binding var showMenu: Bool
     @State private var city = ""
     @State private var keyword = ""
 
@@ -568,7 +621,6 @@ struct SearchStoresView: View {
                             store.cartItems = []
                             store.loadMenu()
                             dismiss()
-                            showMenu = true
                         } label: {
                             HStack {
                                 VStack(alignment: .leading) {
@@ -597,6 +649,7 @@ struct SearchStoresView: View {
 struct MenuView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
+    var onSwitch: (() -> Void)? = nil
     @State private var selectedCategory: String?
     @State private var showCart = false
     @State private var detailMeal: Meal?
@@ -619,7 +672,7 @@ struct MenuView: View {
                     }
                 }
                 Spacer()
-                Button("切换") { dismiss() }
+                Button("切换") { if let onSwitch { onSwitch() } else { dismiss() } }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
