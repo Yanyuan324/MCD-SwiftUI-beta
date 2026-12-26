@@ -109,6 +109,9 @@ func findString(_ value: JSONValue, keyContains: String, depth: Int = 0) -> Stri
 }
 
 func formatPrice(_ raw: Double) -> String {
-    let v = raw >= 1000 ? raw / 100 : raw
-    return String(format: "¥%.2f", v)
+    let cents = NSDecimalNumber(decimal: (Decimal(string: String(raw)) ?? 0) * 100)
+        .rounding(accordingToBehavior: NSDecimalNumberHandler(
+            roundingMode: .plain, scale: 0, raiseOnExactness: false,
+            raiseOnOverflow: false, raiseOnUnderflow: false, raiseOnDivideByZero: false))
+    return String(format: "¥%.2f", cents.doubleValue / 100)
 }
