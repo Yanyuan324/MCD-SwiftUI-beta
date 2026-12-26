@@ -1,5 +1,5 @@
 {
-  "version": "1.1.4",
-  "ipa": "https://github.com/Yanyuan324/MCD-SwiftUI-beta/releases/download/v1.1.4/McDApp-unsigned.ipa",
+  "version": "1.0.5",
+  "ipa": "https://github.com/Yanyuan324/MCD-SwiftUI-beta/releases/download/v1.0.5/McDApp-unsigned.ipa",
   "changelog": "麦当当 1.1.4 更新日志\n\n新增\n1. 首次填 Token 页和设置页新增「微信扫码登录获取 Token」按钮：点开在 App 内打开麦当劳 MCP 开放平台，自动点登录并识别页面二维码\n2. 识别到登录二维码后自动尝试跳转微信登录；直跳不了时自动把二维码存到相册并打开微信扫一扫，选最新一张图即可，也有「重新提取」和「存相册去微信扫」手动按钮；二维码只在内存里用，不记录、不上传，登录后仍需自己在控制台复制 Token 粘贴\n\n修改\n1. 修复 iPad 上底栏跑到顶部的问题：iPad 改用底部自绘底栏，横屏竖屏都固定在底部，双击「我的」回初始页保留；iPhone 仍用系统底栏，不受影响\n\n删除\n1. 删除 iPad 上系统 Tab 栏的顶部显示，改为底部自绘底栏"
 }
