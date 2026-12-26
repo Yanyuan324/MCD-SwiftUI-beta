@@ -7,7 +7,7 @@ import Foundation
 /// the client's signed `api` helper. Nothing here writes, pays or records
 /// credentials; parsers only keep display fields.
 
-public struct McdCloudProfile: Sendable, Equatable {
+public struct McdCloudProfile: Sendable, Equatable, Codable {
     public let nickname: String
     public let avatarURL: String
     public let pointsText: String
@@ -16,7 +16,7 @@ public struct McdCloudProfile: Sendable, Equatable {
     public let badgeImageURL: String
 }
 
-public struct McdCloudOrderProduct: Sendable, Equatable {
+public struct McdCloudOrderProduct: Sendable, Equatable, Codable {
     public let code: String
     public let name: String
     public let quantity: Int
@@ -25,7 +25,7 @@ public struct McdCloudOrderProduct: Sendable, Equatable {
     public let comboNames: [String]
 }
 
-public struct McdCloudOrder: Sendable, Equatable, Identifiable {
+public struct McdCloudOrder: Sendable, Equatable, Codable, Identifiable {
     public var id: String { orderId }
     public let orderId: String
     public let storeCode: String
@@ -40,13 +40,13 @@ public struct McdCloudOrder: Sendable, Equatable, Identifiable {
     public let products: [McdCloudOrderProduct]
 }
 
-public struct McdCloudOrderPage: Sendable, Equatable {
+public struct McdCloudOrderPage: Sendable, Equatable, Codable {
     public let orders: [McdCloudOrder]
     public let hasNext: Bool
     public let nextCursor: String
 }
 
-public struct McdCloudAddress: Sendable, Equatable, Identifiable {
+public struct McdCloudAddress: Sendable, Equatable, Codable, Identifiable {
     public let id: String
     public let name: String
     public let phone: String
@@ -59,7 +59,7 @@ public struct McdCloudAddress: Sendable, Equatable, Identifiable {
     public let isDefault: Bool
 }
 
-public struct McdCloudBadge: Sendable, Equatable, Identifiable {
+public struct McdCloudBadge: Sendable, Equatable, Codable, Identifiable {
     public var id: String { code }
     public let code: String
     public let name: String
@@ -69,13 +69,13 @@ public struct McdCloudBadge: Sendable, Equatable, Identifiable {
     public let typeCode: String
 }
 
-public struct McdCloudBadgeSummary: Sendable, Equatable {
+public struct McdCloudBadgeSummary: Sendable, Equatable, Codable {
     public let totalCount: Int
     public let activatedCount: Int
     public let badges: [McdCloudBadge]
 }
 
-public struct McdCloudCoupon: Sendable, Equatable, Identifiable {
+public struct McdCloudCoupon: Sendable, Equatable, Codable, Identifiable {
     public let id: String
     public let code: String
     public let title: String
@@ -90,7 +90,7 @@ public struct McdCloudCoupon: Sendable, Equatable, Identifiable {
     public let tagLabels: [String]
 }
 
-public struct McdCloudFavoriteStore: Sendable, Equatable, Identifiable {
+public struct McdCloudFavoriteStore: Sendable, Equatable, Codable, Identifiable {
     public var id: String { storeCode + "-" + String(beType) }
     public let storeCode: String
     public let name: String
@@ -101,7 +101,7 @@ public struct McdCloudFavoriteStore: Sendable, Equatable, Identifiable {
     public let distanceText: String
 }
 
-public struct McdCloudMenuProduct: Sendable, Equatable, Identifiable {
+public struct McdCloudMenuProduct: Sendable, Equatable, Codable, Identifiable {
     public var id: String { code }
     public let code: String
     public let name: String
@@ -113,7 +113,7 @@ public struct McdCloudMenuProduct: Sendable, Equatable, Identifiable {
     public let needDetail: Bool
 }
 
-public struct McdCloudMenuCategory: Sendable, Equatable, Identifiable {
+public struct McdCloudMenuCategory: Sendable, Equatable, Codable, Identifiable {
     public var id: String { code + "-" + name }
     public let code: String
     public let name: String
