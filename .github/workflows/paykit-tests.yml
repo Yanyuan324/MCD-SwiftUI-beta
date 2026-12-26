@@ -1,7 +1,9 @@
 name: PayKit Tests
 on:
   push:
-    branches: ["**"]
+    # Feature branches run package tests + simulator build. Main is covered by
+    # the release IPA workflow; avoid queueing a duplicate macOS job there.
+    branches-ignore: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
