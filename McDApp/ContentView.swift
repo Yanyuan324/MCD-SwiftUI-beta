@@ -1717,7 +1717,8 @@ struct SettingsView: View {
     }
     var body: some View {
         Form {
-                Section("MCP Token") {
+                Section {
+
                     HStack {
                         if showToken {
                             TextField("粘贴你的 Token", text: $draft)
@@ -1737,6 +1738,10 @@ struct SettingsView: View {
                     Button("保存") { store.token = draft }
                     Text(store.token.isEmpty ? "还没保存 Token" : "已保存，存在手机本地")
                         .font(.caption).foregroundStyle(.secondary)
+                } header: {
+                    Text("MCP Token")
+                } footer: {
+                    Text("Token 在 [open.mcd.cn/mcp](https://open.mcd.cn/mcp) 登录激活获取，代表你的会员身份，不要分享给任何人。")
                 }
                 Section("版本") {
                     Text("当前版本 \(currentVersion)")
@@ -1747,9 +1752,8 @@ struct SettingsView: View {
                     }
                     LabeledContent("更新包缓存", value: cacheText)
                 }
-                Section("说明") {
-                    Text("Token 在 open.mcd.cn/mcp 登录激活获取，代表你的会员身份，不要分享给任何人。")
-                    Text("作者：衍远")
+                Section {
+                    Text("作者：衍远").foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("设置")
