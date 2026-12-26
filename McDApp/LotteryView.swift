@@ -44,7 +44,6 @@ struct LotteryView: View {
     @State private var resultText: String?
     @State private var errorText: String?
     @State private var drawRecords: [DrawRecord] = []
-    @State private var showRecords = false
     @State private var showMyPrizes = false
     @State private var showClearRecordsConfirm = false
     @State private var loadingPrizes = false
@@ -326,13 +325,32 @@ struct LotteryView: View {
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
             }
+            Section {
+                if drawRecords.isEmpty {
+                    Text("还没有抽奖记录").foregroundStyle(.secondary)
+                } else {
+                    ForEach(drawRecords) { r in recordRow(r) }
+                }
+            } header: {
+                HStack {
+                    Text("抽奖记录")
+                    Spacer()
+                    if !drawRecords.isEmpty {
+                        Button("清空", role: .destructive) { showClearRecordsConfirm = true }
+                            .font(.footnote)
+                            .textCase(nil)
+                    }
+                }
+            }
         }
         .navigationTitle("积分抽奖")
         .refreshable { load() }
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("我的奖品") { showMyPrizes = true }
-                Button("抽奖记录") { showRecords = true }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showMyPrizes = true } label: {
+                    Image(systemName: "gift")
+                }
+                .accessibilityLabel("我的奖品")
             }
         }
         .sheet(isPresented: $showMyPrizes) {
@@ -348,28 +366,6 @@ struct LotteryView: View {
                 .refreshable { loadMyPrizes() }
                 .toolbar {
                     Button("好") { showMyPrizes = false }
-                }
-            }
-        }
-        .sheet(isPresented: $showRecords) {
-            NavigationStack {
-                List {
-                    if drawRecords.isEmpty {
-                        Text("还没有抽奖记录").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(drawRecords) { r in recordRow(r) }
-                    }
-                }
-                .navigationTitle("抽奖记录")
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        if !drawRecords.isEmpty {
-                            Button("清空", role: .destructive) { showClearRecordsConfirm = true }
-                        }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("好") { showRecords = false }
-                    }
                 }
             }
         }
