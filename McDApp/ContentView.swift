@@ -2443,6 +2443,11 @@ struct MineView: View {
                         Label("活动", systemImage: "gift")
                     }
                     NavigationLink {
+                        MyCouponsView()
+                    } label: {
+                        Label("我的优惠券", systemImage: "ticket")
+                    }
+                    NavigationLink {
                         OrdersView()
                     } label: {
                         Label("我的订单", systemImage: "list.bullet.rectangle")
