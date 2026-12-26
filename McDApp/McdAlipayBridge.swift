@@ -21,7 +21,7 @@ enum McdAlipayLauncher {
 
     static func handleReturnURL(_ url: URL) -> Bool {
         guard url.host?.lowercased() == "safepay" else { return false }
-        AlipaySDK.defaultService().processOrderWithPaymentResult(url, standbyCallback: { result in
+        AlipaySDK.defaultService().processOrder(withPaymentResult: url, standbyCallback: { result in
             let status = (result?["resultStatus"] as? String) ?? ""
             let memo = result?["memo"] as? String
             Task { @MainActor in
