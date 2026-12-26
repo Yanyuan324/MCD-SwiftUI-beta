@@ -18,7 +18,6 @@ struct MyCouponsView: View {
     @State private var loading = false
     @State private var errorText: String?
     @State private var expanded: Set<String> = []
-    @State private var previewImage: String?
     @State private var typeFilter = "全部"
     @State private var detailCoupon: MyCoupon?
 
@@ -116,10 +115,7 @@ struct MyCouponsView: View {
     func couponRow(_ c: MyCoupon, count: Int, isGroup: Bool, isExpanded: Bool) -> some View {
         HStack(spacing: 12) {
             if !displayImage(c).isEmpty {
-                Button { previewImage = displayImage(c) } label: {
-                    ProductImageView(image: displayImage(c), size: 56)
-                }
-                .buttonStyle(.plain)
+                ProductImageView(image: displayImage(c), size: 56)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -210,22 +206,6 @@ struct MyCouponsView: View {
         .sheet(item: $detailCoupon) { c in
             CouponDetailView(coupon: c)
                 .environmentObject(store)
-        }
-        .sheet(isPresented: Binding(
-            get: { previewImage != nil },
-            set: { if !$0 { previewImage = nil } }
-        )) {
-            VStack(spacing: 16) {
-                if let img = previewImage {
-                    ProductImageView(image: img, size: 320)
-                }
-                Button("关闭") { previewImage = nil }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 1, green: 0.78, blue: 0))
-                    .foregroundStyle(.black)
-            }
-            .padding()
-            .presentationDetents([.medium, .large])
         }
         .alert("提示", isPresented: Binding(
             get: { errorText != nil },
