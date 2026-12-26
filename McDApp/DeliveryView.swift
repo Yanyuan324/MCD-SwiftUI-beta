@@ -149,6 +149,7 @@ struct AddressManageView: View {
     @State private var address = ""
     @State private var addressDetail = ""
     @State private var saving = false
+    @State private var showHidden = false
 
     var hidden: [DeliveryAddress] {
         store.allAddresses.filter { store.hiddenAddressIDs.contains($0.id) }
@@ -186,14 +187,16 @@ struct AddressManageView: View {
                 }
             }
             if !hidden.isEmpty {
-                Section("已隐藏（\(hidden.count)）") {
-                    Text("这些地址只在本 App 隐藏，官方账号里还在。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    ForEach(hidden) { addr in
-                        HStack {
-                            Text(addr.fullAddress).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("恢复") { store.restoreAddress(addr.id) }
+                Section {
+                    DisclosureGroup("已隐藏（\(hidden.count)）", isExpanded: $showHidden) {
+                        Text("这些地址只在本 App 隐藏，官方账号里还在。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        ForEach(hidden) { addr in
+                            HStack {
+                                Text(addr.fullAddress).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("恢复") { store.restoreAddress(addr.id) }
+                            }
                         }
                     }
                 }
