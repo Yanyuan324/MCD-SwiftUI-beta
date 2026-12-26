@@ -572,6 +572,11 @@ struct OrderDetailView: View {
         return status.isEmpty ? "麦乐送订单" : status
     }
     var isCancelled: Bool { status.contains("已取消") || status.contains("取消") }
+    var isDelivered: Bool {
+        guard order.isDelivery && !isCancelled else { return false }
+        let t = deliveryStatus + status
+        return t.contains("已送达") || t.contains("已签收")
+    }
     var isDeliveryFinished: Bool {
         let t = deliveryStatus + status
         return isCancelled || t.contains("已送达") || t.contains("已完成") || t.contains("已签收") || t.contains("已取餐")
@@ -625,7 +630,11 @@ struct OrderDetailView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 4))
                                 .padding(.top, 8)
                         }
-                        if !status.isEmpty && status != deliveryHeadline {
+                        if isDelivered {
+                            Label("您的餐品已送达，感谢您的支持", systemImage: "checkmark.circle")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        } else if !status.isEmpty && status != deliveryHeadline {
                             Label(status, systemImage: "bicycle")
                                 .foregroundStyle(.secondary)
                         } else {
@@ -634,7 +643,9 @@ struct OrderDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .frame(maxWidth: (isDelivered && !hideMascot) ? 210 : .infinity,
+                           minHeight: (isDelivered && !hideMascot) ? 150 : 0,
+                           alignment: .topLeading)
                     .padding(.horizontal)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
@@ -737,6 +748,13 @@ struct OrderDetailView: View {
                         .scaledToFit()
                         .frame(width: 310)
                         .offset(x: 50, y: -28)
+                        .allowsHitTesting(false)
+                } else if isDelivered && !hideMascot {
+                    Image("DeliveredMascot")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 290)
+                        .offset(x: 60, y: -20)
                         .allowsHitTesting(false)
                 } else if !order.isDelivery && !hideMascot {
                     Image("TrayMascot")
