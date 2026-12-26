@@ -129,6 +129,9 @@ final class AppStore: ObservableObject {
         addresses = allAddresses.filter { !h.contains($0.id) }
     }
     @Published var selectedAddress: DeliveryAddress?
+    @Published var mealSpecCache: [String: Bool] = [:]
+    @Published var checkingSpecCodes: Set<String> = []
+    var mealRoundsCache: [String: [JSONValue]] = [:]
     var pickupStore: Store?
     @Published var currentLocation: CLLocation?
 
@@ -151,6 +154,19 @@ final class AppStore: ObservableObject {
         } else {
             cartItems.append(CartItem(id: meal.code, meal: meal, quantity: qty, roundList: nil, specText: "", extraPrice: 0))
         }
+    }
+    func fetchMealRounds(_ meal: Meal) async throws -> [JSONValue] {
+        if let cached = mealRoundsCache[meal.code] { return cached }
+        checkingSpecCodes.insert(meal.code)
+        defer { checkingSpecCodes.remove(meal.code) }
+        var detailArgs = toolArgs()
+        detailArgs["code"] = .string(meal.code)
+        let r = try await client.callTool(token: token, name: "query-meal-detail", arguments: detailArgs)
+        let data = r.dict["data"] ?? r
+        let rounds = data.dict["rounds"]?.list ?? []
+        mealRoundsCache[meal.code] = rounds
+        mealSpecCache[meal.code] = !rounds.isEmpty
+        return rounds
     }
     func addSpecItem(meal: Meal, quantity: Int, roundList: JSONValue?, specText: String, extraPrice: Double) {
         let id = meal.code + "|" + specText
@@ -352,6 +368,9 @@ final class AppStore: ObservableObject {
 
     func loadMenu() {
         guard let store = selectedStore else { return }
+        mealSpecCache = [:]
+        mealRoundsCache = [:]
+        checkingSpecCodes = []
         run {
             _ = store
             let r = try await self.client.callTool(token: self.token, name: "query-meals", arguments: self.toolArgs())
@@ -938,8 +957,35 @@ struct MenuView: View {
     @State private var selectedCategory: String?
     @State private var showCart = false
     @State private var detailMeal: Meal?
+    @State private var detailRounds: [JSONValue]?
     @State private var showAddress = false
     @State private var showSelected = false
+
+    func tapPlus(_ meal: Meal) {
+        if store.mealSpecCache[meal.code] == true {
+            detailRounds = store.mealRoundsCache[meal.code]
+            detailMeal = meal
+            return
+        }
+        if store.mealSpecCache[meal.code] == false {
+            store.setPlainQuantity(meal, min(20, store.plainQuantity(meal) + 1))
+            return
+        }
+        guard !store.checkingSpecCodes.contains(meal.code) else { return }
+        Task {
+            do {
+                let rounds = try await store.fetchMealRounds(meal)
+                if rounds.isEmpty {
+                    store.setPlainQuantity(meal, min(20, store.plainQuantity(meal) + 1))
+                } else {
+                    detailRounds = rounds
+                    detailMeal = meal
+                }
+            } catch {
+                store.errorText = "规格加载失败：\(error.localizedDescription)"
+            }
+        }
+    }
 
     var categories: [String] {
         var seen: [String] = []
@@ -1028,7 +1074,7 @@ struct MenuView: View {
 
             List(store.meals.filter { $0.category == currentCategory }) { meal in
                 HStack(spacing: 12) {
-                    Button { detailMeal = meal } label: {
+                    Button { detailRounds = store.mealRoundsCache[meal.code]; detailMeal = meal } label: {
                     HStack(spacing: 12) {
                     if let url = URL(string: meal.image), meal.image.hasPrefix("http") {
                         AsyncImage(url: url) { img in
@@ -1044,16 +1090,33 @@ struct MenuView: View {
                         if let p = meal.price {
                             Text(formatPrice(p)).font(.subheadline).foregroundStyle(.orange)
                         }
-                        Text("选规格").font(.caption).foregroundStyle(.secondary)
+                        if store.mealSpecCache[meal.code] == true {
+                            Text("选规格").font(.caption).foregroundStyle(.secondary)
+                        } else if store.checkingSpecCodes.contains(meal.code) {
+                            Text("检查规格…").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     }
                     }
                     Spacer()
-                    Stepper(value: Binding(
-                        get: { store.plainQuantity(meal) },
-                        set: { store.setPlainQuantity(meal, $0) }
-                    ), in: 0...20) {
-                        Text("\(store.plainQuantity(meal))")
+                    HStack(spacing: 10) {
+                        Button {
+                            store.setPlainQuantity(meal, max(0, store.plainQuantity(meal) - 1))
+                        } label: {
+                            Image(systemName: "minus.circle").font(.title3)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.plainQuantity(meal) == 0)
+                        Text("\(store.plainQuantity(meal))").frame(minWidth: 18)
+                        Button { tapPlus(meal) } label: {
+                            if store.checkingSpecCodes.contains(meal.code) {
+                                ProgressView().frame(width: 22, height: 22)
+                            } else {
+                                Image(systemName: "plus.circle.fill").font(.title3).foregroundStyle(.orange)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.checkingSpecCodes.contains(meal.code))
                     }
                     .fixedSize()
                 }
@@ -1166,7 +1229,7 @@ struct MenuView: View {
             }
         }
         .sheet(isPresented: $showCart) { CartView() }
-        .sheet(item: $detailMeal) { meal in MealDetailView(meal: meal) }
+        .sheet(item: $detailMeal) { meal in MealDetailView(meal: meal, initialRounds: detailRounds) }
         .sheet(isPresented: $showAddress) { DeliveryAddressView() }
     }
 }
@@ -1175,15 +1238,39 @@ struct MealDetailView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     let meal: Meal
-    @State private var rounds: [JSONValue] = []
-    @State private var picks: [Int: Int] = [:]
+    var initialRounds: [JSONValue]? = nil
+    @State private var rounds: [JSONValue]
+    @State private var picks: [Int: Int]
     @State private var quantity = 1
-    @State private var loading = true
+    @State private var loading: Bool
     @State private var loadError: String?
 
-    func choices(_ round: JSONValue) -> [JSONValue] {
+    init(meal: Meal, initialRounds: [JSONValue]? = nil) {
+        self.meal = meal
+        self.initialRounds = initialRounds
+        _rounds = State(initialValue: initialRounds ?? [])
+        _picks = State(initialValue: Self.defaultPicks(initialRounds ?? []))
+        _loading = State(initialValue: initialRounds == nil)
+    }
+
+    static func choices(_ round: JSONValue) -> [JSONValue] {
         round.dict["choices"]?.list ?? round.dict["choiceList"]?.list ?? []
     }
+    static func defaultPicks(_ rounds: [JSONValue]) -> [Int: Int] {
+        var result: [Int: Int] = [:]
+        for (ri, round) in rounds.enumerated() {
+            let cs = choices(round)
+            if let idx = cs.firstIndex(where: { ($0.field(["quantity"])?.number ?? 0) > 0 }) {
+                result[ri] = idx
+            } else if let idx = cs.firstIndex(where: { ($0.field(["isDefault"])?.number ?? 0) == 1 }) {
+                result[ri] = idx
+            } else if !cs.isEmpty {
+                result[ri] = 0
+            }
+        }
+        return result
+    }
+    func choices(_ round: JSONValue) -> [JSONValue] { Self.choices(round) }
     func diff(_ choice: JSONValue) -> Double {
         if let n = choice.field(["diffPrice"])?.number { return n }
         let s = choice.str(["diffPrice"])
@@ -1279,28 +1366,11 @@ struct MealDetailView: View {
             .navigationTitle("选规格")
             .navigationBarTitleDisplayMode(.inline)
             .task {
-                guard let s = store.selectedStore else { loading = false; return }
+                guard initialRounds == nil else { return }
+                guard store.selectedStore != nil else { loading = false; return }
                 do {
-                    _ = s
-                    var detailArgs = store.toolArgs()
-                    detailArgs["code"] = .string(meal.code)
-                    let r = try await store.client.callTool(token: store.token, name: "query-meal-detail", arguments: detailArgs)
-                    let data = r.dict["data"] ?? r
-                    rounds = data.dict["rounds"]?.list ?? []
-                    for (ri, round) in rounds.enumerated() {
-                        let cs = choices(round)
-                        if let idx = cs.firstIndex(where: { ($0.field(["quantity"])?.number ?? 0) > 0 }) {
-                            picks[ri] = idx
-                        } else if let idx = cs.firstIndex(where: { ($0.field(["isDefault"])?.number ?? 0) == 1 }) {
-                            picks[ri] = idx
-                        } else if !cs.isEmpty {
-                            picks[ri] = 0
-                        }
-                    }
-                    if rounds.isEmpty {
-                        let msg = r.str(["message"])
-                        if !msg.isEmpty && msg != "请求成功" { loadError = "规格没查到：\(msg)" }
-                    }
+                    rounds = try await store.fetchMealRounds(meal)
+                    picks = Self.defaultPicks(rounds)
                 } catch {
                     loadError = "规格加载失败：\(error.localizedDescription)"
                 }
