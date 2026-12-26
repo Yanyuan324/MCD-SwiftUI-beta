@@ -17,11 +17,17 @@ final class MCPClient {
     private var nextId = 1
     private var initialized = false
     private var sessionId: String?
+    private var initializeTask: Task<Void, Error>?
+    private var generation = 0
     private let lock = NSLock()
 
     func reset() {
+        lock.lock()
         initialized = false
         sessionId = nil
+        initializeTask = nil
+        generation += 1
+        lock.unlock()
     }
 
     private func post(token: String, body: [String: JSONValue]) async throws -> (Data, HTTPURLResponse) {
@@ -92,17 +98,44 @@ final class MCPClient {
     }
 
     private func ensureInitialized(token: String) async throws {
-        if initialized { return }
-        _ = try await rpc(token: token, method: "initialize", params: [
-            "protocolVersion": .string("2025-06-18"),
-            "capabilities": .object([:]),
-            "clientInfo": .object(["name": .string("McD-SwiftUI"), "version": .string("1.0.0")])
-        ])
-        _ = try? await post(token: token, body: [
-            "jsonrpc": .string("2.0"),
-            "method": .string("notifications/initialized")
-        ])
-        initialized = true
+        lock.lock()
+        if initialized {
+            lock.unlock()
+            return
+        }
+        if let task = initializeTask {
+            lock.unlock()
+            try await task.value
+            return
+        }
+        let gen = generation
+        let task = Task<Void, Error> {
+            _ = try await self.rpc(token: token, method: "initialize", params: [
+                "protocolVersion": .string("2025-06-18"),
+                "capabilities": .object([:]),
+                "clientInfo": .object(["name": .string("McD-SwiftUI"), "version": .string("1.0.0")])
+            ])
+            _ = try? await self.post(token: token, body: [
+                "jsonrpc": .string("2.0"),
+                "method": .string("notifications/initialized")
+            ])
+            self.lock.lock()
+            if self.generation == gen { self.initialized = true }
+            self.lock.unlock()
+        }
+        initializeTask = task
+        lock.unlock()
+        do {
+            try await task.value
+        } catch {
+            lock.lock()
+            if generation == gen { initializeTask = nil }
+            lock.unlock()
+            throw error
+        }
+        lock.lock()
+        if generation == gen { initializeTask = nil }
+        lock.unlock()
     }
 
     func callTool(token: String, name: String, arguments: [String: JSONValue]) async throws -> JSONValue {
