@@ -187,10 +187,6 @@ func classifyOrderCategory(_ d: JSONValue, isDelivery: Bool, storeName: String) 
         }
     }
     let joined = texts.joined(separator: " ")
-    let lower = joined.lowercased()
-    if joined.contains("麦咖啡") || lower.contains("mccafe") || lower.contains("mccafé") { return "麦咖啡" }
-    if joined.contains("甜品站") { return "甜品站" }
-    if joined.contains("得来速") || lower.contains("drive-thru") || lower.contains("drivethru") || lower.contains("drive thru") { return "得来速" }
     if isDelivery || joined.contains("麦乐送") { return "麦乐送" }
     return "到店取餐"
 }
@@ -488,7 +484,7 @@ struct OrdersView: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
-                        ForEach(["到店取餐", "麦乐送", "麦咖啡", "甜品站", "得来速"], id: \.self) { name in
+                        ForEach(["到店取餐", "麦乐送"], id: \.self) { name in
                             Button {
                                 categoryFilter = categoryFilter == name ? nil : name
                             } label: {
