@@ -135,6 +135,8 @@ final class AppStore: ObservableObject {
     @Published var payReturnRefreshToken = 0
     @Published var autoClaimText: String?
     var didAutoClaim = false
+    var pendingCoupon: MyCoupon?
+    var applyingCoupon = false
     var awaitingPayReturn = false
     var lastOrderedFingerprint: String?
     @Published var addresses: [DeliveryAddress] = []
@@ -406,7 +408,9 @@ final class AppStore: ObservableObject {
             selectedStore = first
             isDelivery = true
             cartItems = []
-            loadMenu()
+            do { try await loadMenuAsync() } catch {
+                errorText = "菜单加载失败：\(error.localizedDescription)"
+            }
             return true
         } catch {
             errorText = "查可配送餐厅失败：\(error.localizedDescription)"
@@ -424,42 +428,194 @@ final class AppStore: ObservableObject {
     }
 
     func loadMenu() {
-        guard let store = selectedStore else { return }
+        guard selectedStore != nil else { return }
+        run { try await self.loadMenuAsync() }
+    }
+
+    func loadMenuAsync() async throws {
+        guard selectedStore != nil else { return }
         mealSpecCache = [:]
         mealRoundsCache = [:]
         mealDescriptionCache = [:]
         mealDetailImageCache = [:]
         mealModificationCache = [:]
         checkingSpecCodes = []
-        run {
-            _ = store
-            let r = try await self.client.callTool(token: self.token, name: "query-meals", arguments: self.toolArgs())
-            self.meals = Self.parseMeals(r)
-            var imgCache = UserDefaults.standard.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
-            var nameImgCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
-            for m in self.meals where !m.image.isEmpty {
-                imgCache[m.code] = normalizeImageURL(m.image)
-                nameImgCache[m.name] = normalizeImageURL(m.image)
-            }
-            UserDefaults.standard.set(imgCache, forKey: "mealImageCache")
-            UserDefaults.standard.set(nameImgCache, forKey: "mealImageNameCache")
-            var catImgs: [String: String] = [:]
-            let data = r.dict["data"] ?? r
-            for cat in data.dict["categories"]?.list ?? [] {
-                let catName = cat.str(["name", "categoryName", "title"])
-                var img = normalizeImageURL(cat.str(["image", "imageUrl", "picUrl", "icon", "iconUrl", "categoryImage"]))
-                if img.isEmpty, let first = self.meals.first(where: { $0.category == catName && !$0.image.isEmpty }) {
-                    img = normalizeImageURL(first.image)
-                }
-                if !catName.isEmpty && !img.isEmpty { catImgs[catName] = img }
-            }
-            self.categoryImages = catImgs
-            if self.meals.isEmpty {
-                let msg = r.str(["message"])
-                let raw = r.dict["_text"]?.text ?? ""
-                self.errorText = "菜单没解析出来。" + (msg.isEmpty ? "" : "服务器说：\(msg)。") + (raw.isEmpty ? "" : "返回摘要：\(raw.prefix(300))")
-            }
+        let r = try await client.callTool(token: token, name: "query-meals", arguments: toolArgs())
+        meals = Self.parseMeals(r)
+        var imgCache = UserDefaults.standard.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
+        var nameImgCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
+        for m in meals where !m.image.isEmpty {
+            imgCache[m.code] = normalizeImageURL(m.image)
+            nameImgCache[m.name] = normalizeImageURL(m.image)
         }
+        UserDefaults.standard.set(imgCache, forKey: "mealImageCache")
+        UserDefaults.standard.set(nameImgCache, forKey: "mealImageNameCache")
+        var catImgs: [String: String] = [:]
+        let data = r.dict["data"] ?? r
+        for cat in data.dict["categories"]?.list ?? [] {
+            let catName = cat.str(["name", "categoryName", "title"])
+            var img = normalizeImageURL(cat.str(["image", "imageUrl", "picUrl", "icon", "iconUrl", "categoryImage"]))
+            if img.isEmpty, let first = meals.first(where: { $0.category == catName && !$0.image.isEmpty }) {
+                img = normalizeImageURL(first.image)
+            }
+            if !catName.isEmpty && !img.isEmpty { catImgs[catName] = img }
+        }
+        categoryImages = catImgs
+        if meals.isEmpty {
+            let msg = r.str(["message"])
+            let raw = r.dict["_text"]?.text ?? ""
+            errorText = "菜单没解析出来。" + (msg.isEmpty ? "" : "服务器说：\(msg)。") + (raw.isEmpty ? "" : "返回摘要：\(raw.prefix(300))")
+        } else {
+            await applyPendingCouponIfNeeded()
+        }
+    }
+
+    func couponClean(_ raw: String) -> String {
+        var core = raw
+        for (from, to) in [("无糖可口可乐", "可乐"), ("可口可乐", "可乐"), ("零度可乐", "可乐")] {
+            core = core.replacingOccurrences(of: from, with: to)
+        }
+        for token in ["买一送一", "买一赠一", "买二送一", "第二件半价", "第二份半价", "半价",
+                      "兑换券", "优惠券", "立减券", "到店券", "外卖券", "通用券",
+                      "麦乐送", "到店", "堂食", "外卖", "自取", "立减", "满减",
+                      "免费", "专享", "会员", "活动", "限时", "指定", "任意", "单品",
+                      "超大杯", "特大杯", "大杯", "中杯", "小杯", "大份", "中份", "小份", "标准杯",
+                      "券", "满", "减", "赠", "送", "享", "元", "折",
+                      "大", "中", "小"] {
+            core = core.replacingOccurrences(of: token, with: "")
+        }
+        return core.filter { !$0.isWhitespace && !$0.isNumber && !"()（）【】-·/¥￥.,，。:：;；!！?？xX×".contains($0) }
+    }
+
+    func mealForCoupon(_ coupon: MyCoupon) -> Meal? {
+        for code in coupon.productCodes {
+            if let meal = meals.first(where: { $0.code == code }) { return meal }
+        }
+        let generic: Set<String> = ["汉堡", "套餐", "饮料", "小食", "甜品", "咖啡", "餐品", "食品", "商品"]
+        func match(_ text: String) -> Meal? {
+            let target = couponClean(text)
+            guard target.count >= 2, !generic.contains(target) else { return nil }
+            let size = ["大杯", "中杯", "小杯", "大份", "中份", "小份", "大", "中", "小"]
+                .first { text.contains($0) }
+            let scored = meals.compactMap { meal -> (Int, Int, Meal)? in
+                let candidate = couponClean(meal.name)
+                guard candidate.count >= 2, !generic.contains(candidate) else { return nil }
+                var score: Int
+                if candidate == target { score = 1000 + candidate.count }
+                else if target.contains(candidate) { score = 500 + candidate.count }
+                else if candidate.contains(target) { score = target.count }
+                else { return nil }
+                if let size, meal.name.contains(size) { score += 80 }
+                return (score, candidate.count, meal)
+            }
+            return scored.sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }.first?.2
+        }
+        for name in coupon.productNames {
+            if let meal = match(name) { return meal }
+        }
+        return match(coupon.name) ?? match(coupon.desc)
+    }
+
+    func useCoupon(_ coupon: MyCoupon) async {
+        selectedTab = 0
+        pendingCoupon = nil
+        guard selectedStore != nil else {
+            pendingCoupon = coupon
+            autoClaimText = "选好餐厅后自动加对应商品"
+            return
+        }
+        var waits = 0
+        while busy && meals.isEmpty && waits < 40 {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            waits += 1
+        }
+        if meals.isEmpty {
+            busy = true
+            do { try await loadMenuAsync() } catch {
+                errorText = "菜单加载失败：\(error.localizedDescription)"
+            }
+            busy = false
+        }
+        await addCouponProduct(coupon)
+    }
+
+    func applyPendingCouponIfNeeded() async {
+        guard let coupon = pendingCoupon, !applyingCoupon else { return }
+        pendingCoupon = nil
+        selectedTab = 0
+        await addCouponProduct(coupon)
+    }
+
+    func addCouponProduct(_ coupon: MyCoupon) async {
+        guard !applyingCoupon else { return }
+        guard let meal = mealForCoupon(coupon) else {
+            let target = couponClean(coupon.name)
+            if target.count < 2 {
+                autoClaimText = "已到点餐页，选好商品结算时用券"
+            } else {
+                errorText = "没找到「\(coupon.name)」对应的商品，去点餐页手动选吧"
+            }
+            return
+        }
+        applyingCoupon = true
+        defer { applyingCoupon = false }
+        let text = coupon.name + coupon.desc
+        var quantity = 1
+        if text.contains("买二送一") { quantity = 3 }
+        else if text.contains("买一送一") || text.contains("买一赠一")
+                    || text.contains("第二件半价") || text.contains("第二份半价")
+                    || text.contains("两份") || text.contains("2份") || text.contains("×2") {
+            quantity = 2
+        }
+        busy = true
+        defer { busy = false }
+        let rounds: [JSONValue]
+        do {
+            rounds = try await fetchMealRounds(meal)
+        } catch {
+            errorText = "对应商品规格加载失败：\(error.localizedDescription)"
+            return
+        }
+        if rounds.isEmpty && mealModificationCache[meal.code] == nil {
+            setPlainQuantity(meal, min(20, plainQuantity(meal) + quantity))
+        } else {
+            let picks = MealDetailView.defaultPicks(rounds)
+            var arr: [JSONValue] = []
+            var specParts: [String] = []
+            var extra = 0.0
+            for (ri, round) in rounds.enumerated() {
+                let cs = MealDetailView.choices(round)
+                guard let idx = picks[ri], cs.indices.contains(idx) else { continue }
+                let choice = cs[idx]
+                let roundId = round.str(["round", "roundId", "id"])
+                var comboItem: [String: JSONValue] = [
+                    "code": .string(choice.str(["code", "productCode"])),
+                    "quantity": .number(1)
+                ]
+                var part = choice.str(["name", "productName"])
+                if let mod = ModificationSupport.modification(in: choice),
+                   let payload = ModificationSupport.payload(mod, selection: ModificationSupport.defaultSelection(mod)) {
+                    comboItem["modification"] = payload
+                }
+                let diffRaw = choice.field(["diffPrice"])?.number
+                    ?? Double(choice.str(["diffPrice"]).filter { $0.isNumber || $0 == "." || $0 == "-" }) ?? 0
+                extra += diffRaw
+                arr.append(.object([
+                    "round": .string(roundId.isEmpty ? "\(ri + 1)" : roundId),
+                    "comboItemList": .array([.object(comboItem)])
+                ]))
+                if !part.isEmpty { specParts.append(part) }
+            }
+            var topPayload: JSONValue?
+            if let mod = mealModificationCache[meal.code] {
+                topPayload = ModificationSupport.payload(mod, selection: ModificationSupport.defaultSelection(mod))
+            }
+            addSpecItem(meal: meal, quantity: quantity,
+                        roundList: arr.isEmpty ? nil : .array(arr),
+                        modification: topPayload,
+                        specText: specParts.joined(separator: "、"), extraPrice: extra)
+        }
+        autoClaimText = "已加购物车：\(meal.name) ×\(quantity)"
     }
 
     static func parseMeals(_ root: JSONValue) -> [Meal] {
