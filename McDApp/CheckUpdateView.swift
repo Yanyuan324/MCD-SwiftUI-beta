@@ -182,7 +182,7 @@ struct CheckUpdateView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 16)
-                    .background(Color.yellow.opacity(0.35), in: RoundedRectangle(cornerRadius: 24))
+                    .background(Design.brandYellow.opacity(0.35), in: RoundedRectangle(cornerRadius: 24))
                     .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
@@ -193,7 +193,7 @@ struct CheckUpdateView: View {
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 16)
-                        .background(hasUpdate ? Color.yellow : Color.gray.opacity(0.25),
+                        .background(hasUpdate ? Design.brandYellow : Color.gray.opacity(0.25),
                                     in: RoundedRectangle(cornerRadius: 24))
                         .foregroundStyle(hasUpdate ? Color.black : Color.secondary)
                 }
