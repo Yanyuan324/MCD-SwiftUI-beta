@@ -1459,26 +1459,6 @@ struct MineView: View {
                     .padding(.vertical, 6)
                     .listRowBackground(Color(red: 1, green: 0.78, blue: 0))
                 }
-                Section("积分") {
-                    if let acc = store.account {
-                        let d = acc.dict["data"] ?? acc
-                        LabeledContent("可用积分", value: d.str(["availablePoint"]))
-                        LabeledContent("本月到期", value: d.str(["currentMouthExpirePoint", "currentMonthExpirePoint"]))
-                        LabeledContent("累计积分", value: d.str(["accumulativePoint"]))
-                        LabeledContent("已用积分", value: d.str(["usedPoint"]))
-                    } else {
-                        Text("点右上角刷新").foregroundStyle(.secondary)
-                    }
-                }
-                Section("我的优惠券") {
-                    ForEach(Array(store.coupons.enumerated()), id: \.offset) { _, item in
-                        VStack(alignment: .leading) {
-                            Text(item.str(["couponName", "name", "title"]).isEmpty ? "优惠券" : item.str(["couponName", "name", "title"]))
-                            let sub = item.str(["expireTime", "endTime", "validEndTime", "description", "desc"])
-                            if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
-                        }
-                    }
-                }
                 Section {
                     NavigationLink {
                         OrdersView()
