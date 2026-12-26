@@ -574,35 +574,13 @@ final class AppStore: ObservableObject {
         var link = cachedPayLink(orderId: orderId)
         if link.isEmpty, let detail {
             link = Self.extractPayLink(detail)
-            if link.isEmpty {
-                let payId = Self.findField(detail, keys: ["payId"])
-                if !payId.isEmpty, !orderId.isEmpty {
-                    link = "https://m.mcd.cn/mcp/scanToPay?orderId=\(orderId)&payId=\(payId)"
-                }
-            }
+        }
+        if link.isEmpty, !orderId.isEmpty {
+            link = "https://m.mcd.cn/mcp/scanToPay?orderId=\(orderId)"
         }
         if let url = URL(string: link), link.hasPrefix("http") {
             payRequest = PayRequest(url: url)
-            return
-        }
-        Task { @MainActor in
-            if let r = try? await client.callTool(token: token, name: "query-order",
-                                                  arguments: ["orderId": .string(orderId)]) {
-                var fresh = Self.extractPayLink(r)
-                if fresh.isEmpty {
-                    let payId = Self.findField(r, keys: ["payId"])
-                    if !payId.isEmpty, !orderId.isEmpty {
-                        fresh = "https://m.mcd.cn/mcp/scanToPay?orderId=\(orderId)&payId=\(payId)"
-                    }
-                }
-                if let url = URL(string: fresh), fresh.hasPrefix("http") {
-                    var cache = UserDefaults.standard.dictionary(forKey: "payLinkCache") as? [String: String] ?? [:]
-                    cache[orderId] = fresh
-                    UserDefaults.standard.set(cache, forKey: "payLinkCache")
-                    payRequest = PayRequest(url: url)
-                    return
-                }
-            }
+        } else {
             errorText = "没拿到这单的支付链接，去麦当劳 App 我的订单里付款吧"
         }
     }
