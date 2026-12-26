@@ -1024,8 +1024,8 @@ final class AppStore: ObservableObject {
             await wallet.loadCloudFavorites(
                 latitude: currentLocation?.coordinate.latitude,
                 longitude: currentLocation?.coordinate.longitude)
+            guard LoginMode.enabled(LoginMode.favoritesKey) else { return }
             let codes = Set(wallet.cloudFavorites.filter { $0.beType == 1 }.map(\.storeCode))
-            guard !codes.isEmpty else { return }
             stores = stores.map { store in
                 var copy = store
                 copy.isFavorite = codes.contains(store.storeCode)
@@ -1894,7 +1894,8 @@ final class AppStore: ObservableObject {
             await wallet.loadCloudMenu(
                 storeCode: storeCode, date: dateText, time: timeText,
                 dayPartCode: dayPart, orderType: delivery ? 2 : 1)
-            guard selectedStore?.storeCode == storeCode, isDelivery == delivery,
+            guard LoginMode.enabled(LoginMode.menuKey),
+                  selectedStore?.storeCode == storeCode, isDelivery == delivery,
                   !wallet.cloudMenuCategories.isEmpty else { return }
             var merged = meals
             var indexByCode: [String: Int] = [:]
@@ -3498,7 +3499,7 @@ final class AppStore: ObservableObject {
                 await wallet.loadConfiguration()
                 if wallet.configured {
                     await wallet.loadCloudOrders(reset: !wallet.cloudOrderLoaded)
-                    if wallet.cloudOrderLoaded {
+                    if wallet.cloudOrderLoaded && LoginMode.enabled(LoginMode.ordersKey) {
                         self.orders = self.mergeCloudOrders(fresh: fresh)
                         return
                     }
@@ -3519,7 +3520,7 @@ final class AppStore: ObservableObject {
         Task {
             let wallet = McdNativeWalletBridge.shared
             await wallet.loadCloudOrders(reset: false)
-            if wallet.cloudOrderLoaded {
+            if wallet.cloudOrderLoaded && LoginMode.enabled(LoginMode.ordersKey) {
                 let fresh = self.orders.filter { $0.dict["_source"]?.text != "cloud" }
                 self.orders = self.mergeCloudOrders(fresh: fresh)
             }
