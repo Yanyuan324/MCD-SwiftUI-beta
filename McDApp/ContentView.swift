@@ -2197,17 +2197,26 @@ struct MineView: View {
                 Section {
                     HStack(spacing: 14) {
                         Button { showPhotoPicker = true } label: {
-                            if let img = UIImage(data: avatarData) {
-                                Image(uiImage: img)
-                                    .resizable().scaledToFill()
-                                    .frame(width: 64, height: 64)
-                                    .clipShape(Circle())
-                            } else {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .resizable()
-                                    .frame(width: 64, height: 64)
-                                    .foregroundStyle(.gray)
+                            ZStack(alignment: .bottomTrailing) {
+                                if let img = UIImage(data: avatarData) {
+                                    Image(uiImage: img)
+                                        .resizable().scaledToFill()
+                                        .frame(width: 64, height: 64)
+                                        .clipShape(Circle())
+                                } else {
+                                    Image(systemName: "person.crop.circle.fill")
+                                        .resizable()
+                                        .frame(width: 64, height: 64)
+                                        .foregroundStyle(.gray)
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.black)
+                                        .frame(width: 20, height: 20)
+                                        .background(Color.white, in: Circle())
+                                        .overlay(Circle().stroke(Color.black.opacity(0.12), lineWidth: 1))
+                                }
                             }
+                            .frame(width: 64, height: 64)
                         }
                         .buttonStyle(.plain)
                         VStack(alignment: .leading, spacing: 6) {
@@ -2215,9 +2224,14 @@ struct MineView: View {
                                 draftNickname = nickname
                                 showEditNickname = true
                             } label: {
-                                Text(nickname.isEmpty ? "麦当当用户" : nickname)
-                                    .font(.title2.bold())
-                                    .foregroundStyle(.primary)
+                                HStack(spacing: 5) {
+                                    Text(nickname.isEmpty ? "麦当当用户" : nickname)
+                                        .font(.title2.bold())
+                                    Image(systemName: "pencil")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .foregroundStyle(.primary)
                             }
                             .buttonStyle(.plain)
                             Button { showLottery = true } label: {
