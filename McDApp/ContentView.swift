@@ -1181,8 +1181,15 @@ struct MineView: View {
 
 struct ShareSheet: UIViewControllerRepresentable {
     let url: URL
+    var onDone: (Bool) -> Void = { _ in }
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        // 分享完成或取消后，删掉下载的临时 IPA，不留残留
+        vc.completionWithItemsHandler = { _, completed, _, _ in
+            try? FileManager.default.removeItem(at: url)
+            DispatchQueue.main.async { onDone(completed) }
+        }
+        return vc
     }
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
@@ -1192,6 +1199,7 @@ struct SettingsView: View {
     @State private var draft = ""
     @State private var updateText: String?
     @State private var shareURL: URL?
+    @State private var downloadedURL: URL?
     @State private var checking = false
 
     var currentVersion: String {
@@ -1221,6 +1229,7 @@ struct SettingsView: View {
                 try? FileManager.default.removeItem(at: dest)
                 try FileManager.default.moveItem(at: tmp, to: dest)
                 updateText = "新版 \(latest) 已下载，选个签名软件打开"
+                downloadedURL = dest
                 shareURL = dest
             } catch {
                 updateText = "检查更新失败：\(error.localizedDescription)"
@@ -1254,8 +1263,16 @@ struct SettingsView: View {
             .sheet(item: Binding(
                 get: { shareURL.map { ShareItem(url: $0) } },
                 set: { shareURL = $0?.url }
-            )) { item in
-                ShareSheet(url: item.url)
+            ), onDismiss: {
+                // 兜底清理：分享页关掉后临时 IPA 一律删掉
+                if let u = downloadedURL {
+                    try? FileManager.default.removeItem(at: u)
+                    downloadedURL = nil
+                }
+            }) { item in
+                ShareSheet(url: item.url) { _ in
+                    updateText = "分享结束，下载的安装包已自动删除"
+                }
             }
         }
     }
