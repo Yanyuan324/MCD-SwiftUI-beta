@@ -31,13 +31,55 @@ jobs:
         with:
           name: McDApp-unsigned-ipa
           path: McDApp-unsigned.ipa
-      - name: Commit IPA to repo
+      - name: Read version and changelog
+        id: ver
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          data = json.loads(pathlib.Path("version.json").read_text(encoding="utf-8"))
+          version = str(data["version"]).strip()
+          changelog = str(data.get("changelog") or "").strip()
+          log_file = pathlib.Path("更新日志.md")
+          if log_file.exists():
+              text = log_file.read_text(encoding="utf-8").strip()
+              if text:
+                  changelog = text
+          if not changelog:
+              changelog = f"麦当当 {version} 更新日志"
+          pathlib.Path("release-notes.md").write_text(changelog + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"version={version}\n")
+              f.write(f"tag=v{version}\n")
+          PY
+      - name: Commit IPA and sync update link
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
           mkdir -p ipa
           cp McDApp-unsigned.ipa ipa/McDApp-unsigned.ipa
+          python3 - <<'PY'
+          import json, os, pathlib
+          path = pathlib.Path("version.json")
+          data = json.loads(path.read_text(encoding="utf-8"))
+          data["ipa"] = f"https://github.com/Yanyuan324/MCD-SwiftUI-beta/releases/download/{os.environ['TAG']}/McDApp-unsigned.ipa"
+          path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          git add ipa/McDApp-unsigned.ipa
-          git diff --cached --quiet || git commit -m "更新 IPA 包"
+          git add ipa/McDApp-unsigned.ipa version.json
+          git diff --cached --quiet || git commit -m "更新 IPA 包 ${TAG} [skip ci]"
           git pull --rebase origin main
           git push
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "麦当当 $TAG" --notes-file release-notes.md
+            gh release upload "$TAG" McDApp-unsigned.ipa --clobber
+          else
+            gh release create "$TAG" McDApp-unsigned.ipa --title "麦当当 $TAG" --notes-file release-notes.md
+          fi
