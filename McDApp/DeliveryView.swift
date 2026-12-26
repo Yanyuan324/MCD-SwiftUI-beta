@@ -1,10 +1,13 @@
 import SwiftUI
+import CoreLocation
 
 struct DeliveryAddress: Identifiable {
     let id: String
     let fullAddress: String
     let contactName: String
     let phone: String
+    var latitude: Double? = nil
+    var longitude: Double? = nil
 }
 
 struct DeliveryAddressView: View {
@@ -20,6 +23,43 @@ struct DeliveryAddressView: View {
     @State private var address = ""
     @State private var addressDetail = ""
     @State private var saving = false
+    @State private var showFar = false
+
+
+    func distanceMeters(_ addr: DeliveryAddress) -> Double? {
+        guard let loc = store.currentLocation, let lat = addr.latitude, let lng = addr.longitude,
+              lat != 0, lng != 0 else { return nil }
+        return loc.distance(from: CLLocation(latitude: lat, longitude: lng))
+    }
+    var nearAddresses: [DeliveryAddress] {
+        store.addresses.filter { (distanceMeters($0) ?? 0) <= 10000 }
+    }
+    var farAddresses: [DeliveryAddress] {
+        store.addresses.filter { (distanceMeters($0) ?? 0) > 10000 }
+    }
+    @ViewBuilder
+    func addressRow(_ addr: DeliveryAddress) -> some View {
+        Button {
+            Task {
+                if await store.selectDeliveryAddress(addr) {
+                    onSelected()
+                    dismiss()
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(addr.fullAddress).foregroundStyle(.primary)
+                let sub = [addr.contactName, addr.phone].filter { !$0.isEmpty }.joined(separator: " ")
+                if !sub.isEmpty {
+                    Text(sub).font(.caption).foregroundStyle(.secondary)
+                }
+                if let d = distanceMeters(addr) {
+                    Text(d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000))
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -32,21 +72,18 @@ struct DeliveryAddressView: View {
                     }
                 } else {
                     Section("选配送地址") {
-                        ForEach(store.addresses) { addr in
-                            Button {
-                                Task {
-                                    if await store.selectDeliveryAddress(addr) {
-                                        onSelected()
-                                        dismiss()
-                                    }
-                                }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(addr.fullAddress).foregroundStyle(.primary)
-                                    let sub = [addr.contactName, addr.phone].filter { !$0.isEmpty }.joined(separator: " ")
-                                    if !sub.isEmpty {
-                                        Text(sub).font(.caption).foregroundStyle(.secondary)
-                                    }
+                        if nearAddresses.isEmpty {
+                            Text("附近没有可配送地址，超出配送距离的地址在下面").foregroundStyle(.secondary)
+                        }
+                        ForEach(nearAddresses) { addr in
+                            addressRow(addr)
+                        }
+                    }
+                    if !farAddresses.isEmpty {
+                        Section {
+                            DisclosureGroup("超出配送距离（\(farAddresses.count)）", isExpanded: $showFar) {
+                                ForEach(farAddresses) { addr in
+                                    addressRow(addr)
                                 }
                             }
                         }
