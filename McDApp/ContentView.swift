@@ -100,6 +100,16 @@ struct PayRequest: Identifiable {
     let url: URL
 }
 
+// 堂食切外卖时，特制/规格没匹配上先攒在这里，弹窗确认后再加进外卖购物车
+struct PendingDeliverySync: Identifiable {
+    let id = UUID()
+    let items: [CartItem]
+    let issues: [String]
+    let matchedCount: Int
+    let oldTotal: Double
+    let newTotal: Double
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var token: String {
@@ -152,6 +162,12 @@ final class AppStore: ObservableObject {
     @Published var creatingOrder = false
     @Published var payReturnRefreshToken = 0
     @Published var autoClaimText: String?
+    @Published var pendingDeliverySync: PendingDeliverySync?
+    @Published var priceChangeBadge: String?
+    @Published var priceChangeUp = true
+    @Published var priceChangeToken = 0
+    @Published var menuLoadError: String?
+    @Published var showPayReturnPrompt = false
     var didAutoClaim = false
     var pendingCoupon: MyCoupon?
     var applyingCoupon = false
@@ -257,11 +273,27 @@ final class AppStore: ObservableObject {
     }
 
     var cartCount: Int { cartItems.reduce(0) { $0 + $1.quantity } }
-    var cartTotal: Double { cartItems.reduce(0) { $0 + (($1.meal.price ?? 0) + $1.extraPrice) * Double($1.quantity) } }
+    var cartHasMissingPrice: Bool { cartItems.contains { $0.meal.price == nil } }
+    var cartTotal: Double {
+        let total = cartItems.reduce(Decimal(0)) { sum, item in
+            sum + ((Decimal(string: String(item.meal.price ?? 0)) ?? 0) + (Decimal(string: String(item.extraPrice)) ?? 0)) * Decimal(item.quantity)
+        }
+        return NSDecimalNumber(decimal: total).doubleValue
+    }
+    static func itemsTotal(_ items: [CartItem]) -> Double {
+        let total = items.reduce(Decimal(0)) { sum, item in
+            sum + ((Decimal(string: String(item.meal.price ?? 0)) ?? 0) + (Decimal(string: String(item.extraPrice)) ?? 0)) * Decimal(item.quantity)
+        }
+        return NSDecimalNumber(decimal: total).doubleValue
+    }
     func plainQuantity(_ meal: Meal) -> Int {
         cartItems.first(where: { $0.id == meal.code })?.quantity ?? 0
     }
     func setPlainQuantity(_ meal: Meal, _ qty: Int) {
+        if qty > plainQuantity(meal), meal.price == nil {
+            errorText = "「\(meal.name)」没拿到价格，先不加入，刷新菜单再试"
+            return
+        }
         if qty <= 0 {
             cartItems.removeAll { $0.id == meal.code }
         } else if let i = cartItems.firstIndex(where: { $0.id == meal.code }) {
@@ -621,33 +653,101 @@ final class AppStore: ObservableObject {
                 ModificationSupport.extraPrice(mod, selection: selection))
     }
 
+    // 原规格文字里的特制词，如 "可乐（特制：少冰）" / "特制：多芝士、去吉士"
+    static func modificationTokens(in specText: String) -> [String] {
+        var tokens: [String] = []
+        var rest = specText[...]
+        while let range = rest.range(of: "特制：") {
+            let after = rest[range.upperBound...]
+            let segment = after.prefix { $0 != "）" }
+            for token in segment.split(separator: "、").map(String.init) where !token.isEmpty {
+                if !tokens.contains(token) { tokens.append(token) }
+            }
+            rest = after.dropFirst(segment.count)
+        }
+        return tokens
+    }
+
+    func applyDeliverySyncItems(_ items: [CartItem], matched: Int, unmatched: [String],
+                                oldTotal: Double, newTotal: Double) {
+        for item in items {
+            if let i = deliveryCartItems.firstIndex(where: { $0.id == item.id }) {
+                deliveryCartItems[i].quantity += item.quantity
+            } else {
+                deliveryCartItems.append(item)
+            }
+        }
+        let diff = newTotal - oldTotal
+        if abs(diff) >= 0.01 {
+            // 价格变动不弹窗，用底部金额动画 + 差价徽标表现
+            priceChangeUp = diff > 0
+            priceChangeBadge = "外卖价 \(diff > 0 ? "+" : "-")\(formatPrice(abs(diff)))"
+            priceChangeToken += 1
+        }
+        var text = "已匹配堂食餐品到外卖购物车：\(matched) 件"
+        if !unmatched.isEmpty { text += "，没匹配上：\(unmatched.joined(separator: "、"))" }
+        autoClaimText = text
+    }
+
+    func confirmPendingDeliverySync() {
+        guard let pending = pendingDeliverySync else { return }
+        pendingDeliverySync = nil
+        applyDeliverySyncItems(pending.items, matched: pending.matchedCount, unmatched: [],
+                               oldTotal: pending.oldTotal, newTotal: pending.newTotal)
+    }
+
+    func cancelPendingDeliverySync() {
+        guard pendingDeliverySync != nil else { return }
+        pendingDeliverySync = nil
+        autoClaimText = "没把堂食餐品加到外卖购物车，自己选吧"
+    }
+
     func syncPickupCartToDelivery() async {
         guard isDelivery, deliveryCartItems.isEmpty, !pickupCartItems.isEmpty, !meals.isEmpty else { return }
         var matched = 0
         var unmatched: [String] = []
+        var issues: [String] = []
+        var candidate: [CartItem] = []
+        func addCandidate(_ item: CartItem) {
+            if let i = candidate.firstIndex(where: { $0.id == item.id }) {
+                candidate[i].quantity += item.quantity
+            } else {
+                candidate.append(item)
+            }
+        }
         for item in pickupCartItems {
             let meal = meals.first(where: { $0.code == item.meal.code })
                 ?? meals.first(where: { $0.name == item.meal.name })
                 ?? meals.first(where: { couponClean($0.name) == couponClean(item.meal.name) && couponClean($0.name).count >= 2 })
-            guard let meal else { unmatched.append(item.meal.name); continue }
+            guard let meal else {
+                unmatched.append(item.meal.name)
+                issues.append("「\(item.meal.name)」外卖菜单里没有，不会加入")
+                continue
+            }
+            if meal.price == nil {
+                unmatched.append(item.meal.name)
+                issues.append("「\(meal.name)」没拿到外卖价格，不会加入")
+                continue
+            }
+            let originalTokens = Self.modificationTokens(in: item.specText)
             let rounds = (try? await fetchMealRounds(meal)) ?? []
             let pickupCombos: [JSONValue] = (item.roundList?.list ?? []).flatMap {
                 $0.dict["comboItemList"]?.list ?? []
             }
             let specParts = item.specText.split(separator: "、").map(String.init)
             if rounds.isEmpty && mealModificationCache[meal.code] == nil {
-                if let i = deliveryCartItems.firstIndex(where: { $0.id == meal.code }) {
-                    deliveryCartItems[i].quantity += item.quantity
-                } else {
-                    deliveryCartItems.append(CartItem(id: meal.code, meal: meal, quantity: item.quantity,
-                                                      roundList: nil, specText: "", extraPrice: 0))
+                if !originalTokens.isEmpty {
+                    issues.append("「\(meal.name)」外卖这边没有特制（\(originalTokens.joined(separator: "、"))），会按普通款加入")
                 }
+                addCandidate(CartItem(id: meal.code, meal: meal, quantity: item.quantity,
+                                      roundList: nil, specText: "", extraPrice: 0))
                 matched += item.quantity
                 continue
             }
             var arr: [JSONValue] = []
             var parts: [String] = []
             var extra = 0.0
+            var mappedTokens: [String] = []
             let defaults = MealDetailView.defaultPicks(rounds)
             for (ri, round) in rounds.enumerated() {
                 let cs = MealDetailView.choices(round)
@@ -668,6 +768,10 @@ final class AppStore: ObservableObject {
                         }
                     }
                 }
+                if pickIdx == nil, !pickupCombos.isEmpty || specParts.count > 1 {
+                    let fallbackName = cs[defaults[ri] ?? 0].str(["name", "productName"])
+                    issues.append("「\(meal.name)」有一项规格没匹配上，会用默认的「\(fallbackName)」")
+                }
                 let idx = pickIdx ?? defaults[ri] ?? 0
                 let choice = cs[idx]
                 let choiceName = choice.str(["name", "productName"])
@@ -683,7 +787,10 @@ final class AppStore: ObservableObject {
                     let mapped = mappedModification(pickupCombo?.dict["modification"],
                                                     hint: pickupCombo == nil ? hint : "", to: mod)
                     if let payload = mapped.payload { comboItem["modification"] = payload }
-                    if !mapped.text.isEmpty { part += "（特制：\(mapped.text)）" }
+                    if !mapped.text.isEmpty {
+                        part += "（特制：\(mapped.text)）"
+                        mappedTokens += mapped.text.split(separator: "、").map(String.init)
+                    }
                     extra += mapped.extra
                 }
                 let diffRaw = choice.field(["diffPrice"])?.number
@@ -703,19 +810,38 @@ final class AppStore: ObservableObject {
                 let mapped = mappedModification(item.modification,
                                                 hint: item.modification == nil ? hint : "", to: mod)
                 topPayload = mapped.payload
-                if !mapped.text.isEmpty { parts.append("特制：\(mapped.text)") }
+                if !mapped.text.isEmpty {
+                    parts.append("特制：\(mapped.text)")
+                    mappedTokens += mapped.text.split(separator: "、").map(String.init)
+                }
                 extra += mapped.extra
             }
-            addSpecItem(meal: meal, quantity: item.quantity,
-                        roundList: arr.isEmpty ? nil : .array(arr),
-                        modification: topPayload,
-                        specText: parts.joined(separator: "、"), extraPrice: extra)
+            let missingTokens = originalTokens.filter { token in
+                !mappedTokens.contains(token)
+                    && !mappedTokens.contains("去\(token)")
+                    && !(token.hasPrefix("去") && mappedTokens.contains(String(token.dropFirst())))
+            }
+            if !missingTokens.isEmpty {
+                issues.append("「\(meal.name)」的特制 \(missingTokens.joined(separator: "、")) 外卖这边没有，会去掉后加入")
+            }
+            let specText = parts.joined(separator: "、")
+            addCandidate(CartItem(id: meal.code + "|" + specText,
+                                  meal: meal, quantity: item.quantity,
+                                  roundList: arr.isEmpty ? nil : .array(arr),
+                                  modification: topPayload,
+                                  specText: specText, extraPrice: extra))
             matched += item.quantity
         }
-        if matched > 0 {
-            var text = "已匹配堂食餐品到外卖购物车：\(matched) 件"
-            if !unmatched.isEmpty { text += "，没匹配上：\(unmatched.joined(separator: "、"))" }
-            autoClaimText = text
+        let oldTotal = Self.itemsTotal(pickupCartItems.filter { !unmatched.contains($0.meal.name) })
+        let newTotal = Self.itemsTotal(candidate)
+        if !issues.isEmpty {
+            // 特制/规格有缺失：先弹窗列清楚，确认后再加入；价格变动不在这里拦，靠动画提示
+            pendingDeliverySync = PendingDeliverySync(items: candidate, issues: issues,
+                                                      matchedCount: matched,
+                                                      oldTotal: oldTotal, newTotal: newTotal)
+        } else if matched > 0 {
+            applyDeliverySyncItems(candidate, matched: matched, unmatched: unmatched,
+                                   oldTotal: oldTotal, newTotal: newTotal)
         } else if !unmatched.isEmpty {
             autoClaimText = "堂食餐品在外卖菜单没匹配上：\(unmatched.joined(separator: "、"))"
         }
@@ -731,7 +857,20 @@ final class AppStore: ObservableObject {
 
     func loadMenu() {
         guard selectedStore != nil else { return }
-        run { try await self.loadMenuAsync() }
+        busy = true
+        errorText = nil
+        Task {
+            do {
+                try await loadMenuAsync()
+            } catch {
+                // 刷新失败保留旧菜单，只在菜单上方给重试条，不弹错打断点餐
+                menuLoadError = meals.isEmpty
+                    ? "菜单加载失败：\(error.localizedDescription)"
+                    : "菜单刷新失败，先看旧菜单：\(error.localizedDescription)"
+                if meals.isEmpty { errorText = menuLoadError }
+            }
+            busy = false
+        }
     }
 
     func loadMenuAsync() async throws {
@@ -743,7 +882,11 @@ final class AppStore: ObservableObject {
         mealModificationCache = [:]
         checkingSpecCodes = []
         let r = try await client.callTool(token: token, name: "query-meals", arguments: toolArgs())
-        meals = Self.parseMeals(r)
+        let parsed = Self.parseMeals(r)
+        if !parsed.isEmpty {
+            meals = parsed
+            menuLoadError = nil
+        }
         var imgCache = UserDefaults.standard.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
         var nameImgCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
         for m in meals where !m.image.isEmpty {
@@ -779,10 +922,13 @@ final class AppStore: ObservableObject {
             catImgs[m.category] = normalizeImageURL(m.image)
         }
         categoryImages = catImgs
-        if meals.isEmpty {
+        if parsed.isEmpty {
             let msg = r.str(["message"])
             let raw = r.dict["_text"]?.text ?? ""
-            errorText = "菜单没解析出来。" + (msg.isEmpty ? "" : "服务器说：\(msg)。") + (raw.isEmpty ? "" : "返回摘要：\(raw.prefix(300))")
+            menuLoadError = meals.isEmpty
+                ? "菜单没解析出来。" + (msg.isEmpty ? "" : "服务器说：\(msg)。") + (raw.isEmpty ? "" : "返回摘要：\(raw.prefix(300))")
+                : "菜单刷新没解析出来，先看旧菜单"
+            if meals.isEmpty { errorText = menuLoadError }
         } else {
             await applyPendingCouponIfNeeded()
         }
@@ -1145,6 +1291,10 @@ final class AppStore: ObservableObject {
     }
 
     func createOrder() {
+        if cartHasMissingPrice {
+            errorText = "购物车里有餐品没拿到价格，刷新菜单或删掉它再下单"
+            return
+        }
         if creatingOrder {
             errorText = "正在创建订单，请勿重复点击"
             return
@@ -1318,6 +1468,7 @@ final class AppStore: ObservableObject {
         awaitingPayReturn = false
         payReturnRefreshToken += 1
         loadOrders()
+        showPayReturnPrompt = true
     }
 
     // order-list 没有分页参数，官方固定只返回最近 10 单，传 pageNum/pageSize 会被忽略。
@@ -1340,6 +1491,7 @@ final class AppStore: ObservableObject {
         merged = Array(merged.prefix(200))
         if let data = try? JSONEncoder().encode(merged) {
             UserDefaults.standard.set(data, forKey: "orderHistoryCacheV1")
+            UserDefaults.standard.set(1, forKey: "orderHistoryCacheVersion")
         }
         return merged
     }
@@ -1632,6 +1784,24 @@ struct ContentView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(store.errorText ?? "")
+        }
+        .alert("外卖这边有点不一样", isPresented: Binding(
+            get: { store.pendingDeliverySync != nil },
+            set: { if !$0 { store.cancelPendingDeliverySync() } }
+        )) {
+            Button("就这样加入") { store.confirmPendingDeliverySync() }
+            Button("不加入", role: .cancel) { store.cancelPendingDeliverySync() }
+        } message: {
+            Text((store.pendingDeliverySync?.issues ?? []).joined(separator: "\n"))
+        }
+        .alert("付好了吗？", isPresented: $store.showPayReturnPrompt) {
+            Button("去看订单") {
+                store.selectedTab = 1
+                store.loadOrders()
+            }
+            Button("还没付", role: .cancel) {}
+        } message: {
+            Text("已帮你刷新订单。没付的话在 15 分钟内去订单里继续付款，别重复下单。")
         }
         .alert("发现新版 \(updateVersion)", isPresented: $showUpdatePrompt) {
             Button("下载") { downloadUpdate() }
@@ -1934,6 +2104,7 @@ struct SearchStoresView: View {
 struct SearchMealsView: View {
     @EnvironmentObject var store: AppStore
     @State private var keyword = ""
+    @State private var debouncedKeyword = ""
     @State private var detailMeal: Meal?
     @State private var detailRounds: [JSONValue]?
 
@@ -1992,8 +2163,8 @@ struct SearchMealsView: View {
     }
 
     private var results: [Meal] {
-        let rawTokens = keyword.split(whereSeparator: { $0.isWhitespace }).map { normalized(String($0)) }.filter { !$0.isEmpty }
-        let query = normalized(keyword)
+        let rawTokens = debouncedKeyword.split(whereSeparator: { $0.isWhitespace }).map { normalized(String($0)) }.filter { !$0.isEmpty }
+        let query = normalized(debouncedKeyword)
         guard !query.isEmpty else { return [] }
         let tokens = rawTokens.isEmpty ? [query] : rawTokens
         return uniqueMeals
@@ -2004,6 +2175,10 @@ struct SearchMealsView: View {
 
     private func tapPlus(_ meal: Meal) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if meal.price == nil {
+            store.errorText = "「\(meal.name)」没拿到价格，刷新菜单再试"
+            return
+        }
         if store.mealSpecCache[meal.code] == true {
             detailRounds = store.mealRoundsCache[meal.code]
             detailMeal = meal
@@ -2036,21 +2211,14 @@ struct SearchMealsView: View {
                     Text("菜单还没加载，先回菜单页等一下")
                         .foregroundStyle(.secondary)
                         .padding(.top, 40)
-                } else if keyword.trimmingCharacters(in: .whitespaces).isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "magnifyingglass").font(.largeTitle).foregroundStyle(.orange)
-                        Text("搜菜品，支持模糊搜索").font(.headline)
-                        Text("比如输入「麦辣 鸡腿」「薯条」「可乐」，不用打全名")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(.top, 40)
-                    .padding(.horizontal)
-                } else if results.isEmpty {
-                    Text("没找到「\(keyword)」，换个关键词试试")
-                        .foregroundStyle(.secondary)
+                } else if debouncedKeyword.trimmingCharacters(in: .whitespaces).isEmpty {
+                    ContentUnavailableView("搜菜品，支持模糊搜索", systemImage: "magnifyingglass",
+                                           description: Text("比如输入「麦辣 鸡腿」「薯条」「可乐」，不用打全名"))
                         .padding(.top, 40)
-                        .padding(.horizontal)
+                } else if results.isEmpty {
+                    ContentUnavailableView("没找到「\(debouncedKeyword)」", systemImage: "magnifyingglass",
+                                           description: Text("换个关键词试试，或看看是不是不在当前时段菜单里"))
+                        .padding(.top, 40)
                 } else {
                     Text("找到 \(results.count) 个菜品")
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -2069,8 +2237,14 @@ struct SearchMealsView: View {
                                     if let price = meal.price {
                                         Text(formatPrice(price))
                                             .font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
+                                            .monospacedDigit()
                                             .lineLimit(1).minimumScaleFactor(0.75).allowsTightening(true)
                                             .fixedSize(horizontal: true, vertical: false)
+                                            .layoutPriority(2)
+                                    } else {
+                                        Text("价格待确认")
+                                            .font(.subheadline.bold()).foregroundStyle(.orange)
+                                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                             .layoutPriority(2)
                                     }
                                     Spacer(minLength: 4)
@@ -2108,7 +2282,7 @@ struct SearchMealsView: View {
                                                     .frame(minWidth: 68)
                                             }
                                         }
-                                        .background(Color.yellow)
+                                        .background(Design.brandYellow)
                                         .clipShape(Capsule())
                                         .buttonStyle(PressScaleButtonStyle())
                                         .disabled(store.checkingSpecCodes.contains(meal.code))
@@ -2120,8 +2294,8 @@ struct SearchMealsView: View {
                             .frame(minHeight: 84)
                         }
                         .padding(12)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .background(Design.card)
+                        .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius))
                         .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -2133,10 +2307,14 @@ struct SearchMealsView: View {
             }
             .padding(12)
         }
-        .background(Color.gray.opacity(0.06))
+        .background(Design.pageBackground)
         .navigationTitle("搜索菜品")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $keyword, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜菜品，如：麦辣鸡腿")
+        .task(id: keyword) {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if !Task.isCancelled { debouncedKeyword = keyword }
+        }
         .sheet(item: $detailMeal) { meal in MealDetailView(meal: meal, initialRounds: detailRounds) }
     }
 }
@@ -2152,9 +2330,16 @@ struct MenuView: View {
     @State private var showAddress = false
     @State private var showSelected = false
     @State private var editingItem: CartItem?
+    @State private var pricePulse = false
+    @Namespace private var categoryNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func tapPlus(_ meal: Meal) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if meal.price == nil {
+            store.errorText = "「\(meal.name)」没拿到价格，刷新菜单再试"
+            return
+        }
         if store.mealSpecCache[meal.code] == true {
             detailRounds = store.mealRoundsCache[meal.code]
             detailMeal = meal
@@ -2188,6 +2373,8 @@ struct MenuView: View {
     var currentCategory: String { selectedCategory ?? categories.first ?? "" }
 
     var body: some View {
+        GeometryReader { geo in
+        let compact = geo.size.width < 390
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
@@ -2222,7 +2409,9 @@ struct MenuView: View {
                             }
                         }
                     } else if store.isDelivery {
-                        store.switchToPickup()
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                            store.switchToPickup()
+                        }
                     }
                 }
             )) {
@@ -2246,12 +2435,26 @@ struct MenuView: View {
                 .padding(.horizontal)
                 .padding(.bottom, 8)
             }
+            if let menuError = store.menuLoadError {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.exclamationmark").foregroundStyle(.orange)
+                    Text(menuError).font(.caption).lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("重试") { store.loadMenu() }
+                        .font(.caption.bold())
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+            }
         HStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(categories, id: \.self) { cat in
                         Button {
-                            selectedCategory = cat
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                                selectedCategory = cat
+                            }
                         } label: {
                             VStack(spacing: 6) {
                                 if let img = store.categoryImages[cat], !img.isEmpty {
@@ -2265,13 +2468,21 @@ struct MenuView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
                             .padding(.horizontal, 4)
-                            .background(cat == currentCategory ? Color.white : Color.gray.opacity(0.08))
+                            .background(cat == currentCategory ? Design.card : Color.gray.opacity(0.08))
+                            .overlay(alignment: .leading) {
+                                if cat == currentCategory {
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .fill(Color.red)
+                                        .frame(width: 3)
+                                        .matchedGeometryEffect(id: "categoryIndicator", in: categoryNamespace)
+                                }
+                            }
                             .foregroundStyle(cat == currentCategory ? .red : .primary)
                         }
                     }
                 }
             }
-            .frame(width: 84)
+            .frame(width: compact ? 72 : 84)
             .background(Color.gray.opacity(0.08))
 
             ScrollView {
@@ -2281,7 +2492,7 @@ struct MenuView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     ForEach(store.meals.filter { $0.category == currentCategory }) { meal in
                         HStack(alignment: .top, spacing: 12) {
-                            ProductImageView(image: meal.image, size: 108)
+                            ProductImageView(image: meal.image, size: compact ? 84 : 108)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(meal.name)
                                     .font(.headline).foregroundStyle(.primary)
@@ -2301,8 +2512,14 @@ struct MenuView: View {
                                     if let price = meal.price {
                                         Text(formatPrice(price))
                                             .font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
+                                            .monospacedDigit()
                                             .lineLimit(1).minimumScaleFactor(0.75).allowsTightening(true)
                                             .fixedSize(horizontal: true, vertical: false)
+                                            .layoutPriority(2)
+                                    } else {
+                                        Text("价格待确认")
+                                            .font(.subheadline.bold()).foregroundStyle(.orange)
+                                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                             .layoutPriority(2)
                                     }
                                     Spacer(minLength: 4)
@@ -2342,7 +2559,7 @@ struct MenuView: View {
                                                     .frame(minWidth: 68)
                                             }
                                         }
-                                        .background(Color.yellow)
+                                        .background(Design.brandYellow)
                                         .clipShape(Capsule())
                                         .buttonStyle(PressScaleButtonStyle())
                                         .disabled(store.checkingSpecCodes.contains(meal.code))
@@ -2351,11 +2568,11 @@ struct MenuView: View {
                                     }
                                 }
                             }
-                            .frame(minHeight: 108)
+                            .frame(minHeight: compact ? 84 : 108)
                         }
                         .padding(12)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .background(Design.card)
+                        .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius))
                         .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -2366,7 +2583,7 @@ struct MenuView: View {
                 }
                 .padding(12)
             }
-            .background(Color.gray.opacity(0.06))
+            .background(Design.pageBackground)
         }
         }
         .navigationTitle("菜单")
@@ -2384,7 +2601,11 @@ struct MenuView: View {
                 if showSelected {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack {
-                            Text("已选餐品").font(.headline)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("已选餐品").font(.headline)
+                                Text("\(store.isDelivery ? "外卖" : "堂食") · \(store.selectedStore?.name ?? "")")
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
                             Spacer()
                             Button {
                                 store.cartItems = []
@@ -2411,13 +2632,15 @@ struct MenuView: View {
                                                     .fixedSize(horizontal: false, vertical: true)
                                             }
                                             HStack(spacing: 8) {
-                                                Text(formatPrice((item.meal.price ?? 0) + item.extraPrice))
+                                                Text(item.meal.price == nil ? "价格待确认"
+                                                     : formatPrice((item.meal.price ?? 0) + item.extraPrice))
                                                     .font(.subheadline).foregroundStyle(.orange)
+                                                    .monospacedDigit()
                                                 Button { editingItem = item } label: {
                                                     Text("改规格")
                                                         .font(.caption).foregroundStyle(.black)
                                                         .padding(.horizontal, 8).padding(.vertical, 3)
-                                                        .background(Color.yellow)
+                                                        .background(Design.brandYellow)
                                                         .clipShape(Capsule())
                                                 }
                                                 .buttonStyle(.plain)
@@ -2470,8 +2693,8 @@ struct MenuView: View {
                         .frame(height: CGFloat(min(max(store.cartItems.count, 1), 3)) * 95)
                         .scrollDisabled(store.cartItems.count <= 3)
                     }
-                    .background(Color.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .background(Design.card)
+                    .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius))
                     .shadow(radius: 8)
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
@@ -2484,11 +2707,31 @@ struct MenuView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "cart.fill").foregroundStyle(.orange)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(formatPrice(store.cartTotal))
-                                    .font(.headline).foregroundStyle(.orange)
+                                HStack(spacing: 6) {
+                                    Text(store.cartHasMissingPrice ? "价格待确认" : formatPrice(store.cartTotal))
+                                        .font(.headline)
+                                        .foregroundStyle(pricePulse ? (store.priceChangeUp ? .red : .green) : .orange)
+                                        .monospacedDigit()
+                                        .contentTransition(.numericText())
+                                        .scaleEffect(pricePulse && !reduceMotion ? 1.18 : 1, anchor: .leading)
+                                    if let badge = store.priceChangeBadge {
+                                        Text(badge)
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(store.priceChangeUp ? Color.red : Color.green, in: Capsule())
+                                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                                    }
+                                }
                                 Text("已选 \(store.cartCount) 件")
                                     .font(.caption).foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                    .contentTransition(.numericText())
                             }
+                            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.55),
+                                       value: store.cartTotal)
+                            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.55),
+                                       value: pricePulse)
                             Image(systemName: showSelected ? "chevron.down" : "chevron.up")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
@@ -2497,8 +2740,9 @@ struct MenuView: View {
                     Spacer()
                     Button("去结算") { showSelected = false; showCart = true }
                         .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .disabled(store.cartCount == 0)
+                        .tint(Design.brandYellow)
+                        .foregroundStyle(.black)
+                        .disabled(store.cartCount == 0 || store.cartHasMissingPrice || store.menuLoadError != nil)
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 10)
@@ -2513,6 +2757,19 @@ struct MenuView: View {
                            editingItem: item)
         }
         .sheet(isPresented: $showAddress) { DeliveryAddressView() }
+        .task(id: store.priceChangeToken) {
+            guard store.priceChangeToken > 0 else { return }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.5)) {
+                pricePulse = true
+            }
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { pricePulse = false }
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if !Task.isCancelled {
+                withAnimation { store.priceChangeBadge = nil }
+            }
+        }
+        }
     }
 }
 
@@ -2709,7 +2966,7 @@ struct ModificationSheet: View {
                                                         .frame(width: 80, height: 80)
                                                         .clipShape(Circle())
                                                         .overlay {
-                                                            Circle().stroke(selected ? Color.yellow : Color.gray.opacity(0.25),
+                                                            Circle().stroke(selected ? Design.brandYellow : Color.gray.opacity(0.25),
                                                                             lineWidth: selected ? 3 : 1)
                                                         }
                                                     if selected {
@@ -2717,7 +2974,7 @@ struct ModificationSheet: View {
                                                             .font(.caption.bold())
                                                             .foregroundStyle(.black)
                                                             .frame(width: 24, height: 24)
-                                                            .background(Color.yellow)
+                                                            .background(Design.brandYellow)
                                                             .clipShape(Circle())
                                                             .offset(x: 4, y: -4)
                                                     }
@@ -2750,8 +3007,8 @@ struct ModificationSheet: View {
                                                     .padding(.vertical, 14)
                                                     .padding(.horizontal, 6)
                                                     .overlay {
-                                                        RoundedRectangle(cornerRadius: 12)
-                                                            .stroke(selected ? Color.yellow : Color.gray.opacity(0.3),
+                                                        RoundedRectangle(cornerRadius: Design.smallRadius)
+                                                            .stroke(selected ? Design.brandYellow : Color.gray.opacity(0.3),
                                                                     lineWidth: selected ? 3 : 1)
                                                     }
                                                     if selected {
@@ -2759,7 +3016,7 @@ struct ModificationSheet: View {
                                                             .font(.caption.bold())
                                                             .foregroundStyle(.black)
                                                             .frame(width: 24, height: 24)
-                                                            .background(Color.yellow)
+                                                            .background(Design.brandYellow)
                                                             .clipShape(Circle())
                                                             .offset(x: 4, y: -8)
                                                     }
@@ -2777,7 +3034,7 @@ struct ModificationSheet: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 20)
             }
-            .background(Color.white)
+            .background(Design.card)
             .navigationTitle("\(title)特制")
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom) {
@@ -2787,12 +3044,12 @@ struct ModificationSheet: View {
                         .foregroundStyle(.black)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 16)
-                        .background(Color.yellow)
+                        .background(Design.brandYellow)
                         .clipShape(Capsule())
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(Color.white)
+                .background(Design.card)
             }
         }
     }
@@ -3144,6 +3401,7 @@ struct MealDetailView: View {
         Task { await applySelectedChoiceImage(image, request: request) }
     }
     var totalPrice: Double { ((meal.price ?? 0) + extraTotal) * Double(quantity) }
+    var priceMissing: Bool { meal.price == nil }
     func diffText(_ choice: JSONValue) -> String {
         let d = diff(choice)
         let v = abs(d) >= 1000 ? abs(d) / 100 : abs(d)
@@ -3154,6 +3412,11 @@ struct MealDetailView: View {
         choice.field(["originalPrice", "originPrice", "singlePrice", "unitPrice", "price"])?.number
     }
     func addToCart() {
+        if priceMissing {
+            store.errorText = "「\(meal.name)」没拿到价格，刷新菜单再试"
+            return
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         var roundList: JSONValue?
         var specParts: [String] = []
         if !rounds.isEmpty {
@@ -3280,7 +3543,7 @@ struct MealDetailView: View {
                                         .font(.headline)
                                         .foregroundStyle(.black)
                                         .frame(width: 30, height: 30)
-                                        .background(Color.yellow)
+                                        .background(Design.brandYellow)
                                         .clipShape(Circle())
                                 }
                                 .disabled(quantity >= 20)
@@ -3311,7 +3574,7 @@ struct MealDetailView: View {
                                         .foregroundStyle(.black)
                                         .padding(.horizontal, 22)
                                         .padding(.vertical, 8)
-                                        .background(Color.yellow)
+                                        .background(Design.brandYellow)
                                         .clipShape(RoundedRectangle(cornerRadius: 8))
                                 }
                                 .buttonStyle(.plain)
@@ -3365,7 +3628,7 @@ struct MealDetailView: View {
                                                         .font(.caption.bold())
                                                         .foregroundStyle(.black)
                                                         .frame(width: 24, height: 24)
-                                                        .background(Color.yellow)
+                                                        .background(Design.brandYellow)
                                                         .clipShape(Circle())
                                                         .padding(4)
                                                 } else {
@@ -3389,7 +3652,7 @@ struct MealDetailView: View {
                                                     .foregroundStyle(.black)
                                                     .frame(maxWidth: .infinity)
                                                     .padding(.vertical, 8)
-                                                    .background(Color.yellow)
+                                                    .background(Design.brandYellow)
                                                     .clipShape(RoundedRectangle(cornerRadius: 8))
                                             }
                                             .buttonStyle(.plain)
@@ -3411,29 +3674,33 @@ struct MealDetailView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 18)
                     .padding(.bottom, 24)
-                    .background(Color.white)
+                    .background(Design.card)
                     .clipShape(RoundedRectangle(cornerRadius: 18))
                     .offset(y: -18)
                     .padding(.bottom, -18)
                 }
             }
-            .background(Color.white)
+            .background(Design.card)
             .navigationBarHidden(true)
             .safeAreaInset(edge: .bottom) {
                 Button { addToCart() } label: {
-                    Text("\(formatPrice(totalPrice))  \(editingItem == nil ? "加入购物车" : "保存修改")")
+                    Text(priceMissing ? "价格待确认，刷新菜单再试"
+                         : "\(formatPrice(totalPrice))  \(editingItem == nil ? "加入购物车" : "保存修改")")
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: totalPrice)
                         .font(.headline)
                         .foregroundStyle(.black)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 16)
-                        .background(Color.yellow)
+                        .background(Design.brandYellow)
                         .clipShape(Capsule())
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(Color.white)
-                .disabled(loading)
-                .opacity(loading ? 0.6 : 1)
+                .background(Design.card)
+                .disabled(loading || priceMissing)
+                .opacity(loading || priceMissing ? 0.6 : 1)
             }
             .onAppear { applyEditingItem() }
             .task {
@@ -3489,15 +3756,18 @@ struct CartView: View {
                                 Text("改规格")
                                     .font(.caption).foregroundStyle(.black)
                                     .padding(.horizontal, 8).padding(.vertical, 3)
-                                    .background(Color.yellow)
+                                    .background(Design.brandYellow)
                                     .clipShape(Capsule())
                             }
                             .buttonStyle(.plain)
                         }
                         Spacer()
-                        Text("×\(item.quantity)")
+                        Text("×\(item.quantity)").monospacedDigit()
                         if let p = item.meal.price {
-                            Text(formatPrice((p + item.extraPrice) * Double(item.quantity))).foregroundStyle(.orange)
+                            Text(formatPrice((p + item.extraPrice) * Double(item.quantity)))
+                                .foregroundStyle(.orange).monospacedDigit()
+                        } else {
+                            Text("价格待确认").foregroundStyle(.orange)
                         }
                     }
                     .swipeActions {
@@ -3535,7 +3805,8 @@ struct CartView: View {
                     HStack {
                         Text("合计")
                         Spacer()
-                        Text(formatPrice(store.cartTotal)).font(.headline).foregroundStyle(.orange)
+                        Text(store.cartHasMissingPrice ? "价格待确认" : formatPrice(store.cartTotal))
+                            .font(.headline).foregroundStyle(.orange).monospacedDigit()
                     }
                     if let text = store.priceText {
                         Text(text)
@@ -3551,7 +3822,7 @@ struct CartView: View {
                             Text("确认下单")
                         }
                     }
-                    .disabled(store.cartItems.isEmpty)
+                    .disabled(store.cartItems.isEmpty || store.cartHasMissingPrice || store.creatingOrder)
                     .opacity(store.creatingOrder ? 0.6 : 1)
                 }
                 if let url = store.payURL {
@@ -3684,6 +3955,8 @@ struct MineView: View {
                                     CoinStackIcon()
                                     Text(pointsText)
                                         .font(.title3.bold())
+                                        .monospacedDigit()
+                                        .contentTransition(.numericText())
                                     Image(systemName: "chevron.right")
                                         .font(.caption.bold())
                                         .foregroundStyle(.secondary)
@@ -3694,8 +3967,10 @@ struct MineView: View {
                         }
                         Spacer()
                     }
-                    .padding(.vertical, 6)
-                    .listRowBackground(Color(red: 1, green: 0.78, blue: 0))
+                    .padding(.top, 10)
+                    .padding(.bottom, 14)
+                    .frame(minHeight: 112)
+                    .listRowBackground(Design.brandYellow)
                 }
                 Section {
                     NavigationLink {
@@ -3739,6 +4014,7 @@ struct MineView: View {
                        let img = UIImage(data: data),
                        let jpg = img.jpegData(compressionQuality: 0.8) {
                         avatarData = jpg
+                        store.autoClaimText = "头像只在本地生效"
                     }
                 }
             }
