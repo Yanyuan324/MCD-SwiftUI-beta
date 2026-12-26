@@ -120,13 +120,7 @@ final class AppStore: ObservableObject {
     @Published var payExpireText: String?
     @Published var coupons: [JSONValue] = []
     @Published var account: JSONValue?
-    @Published var orders: [JSONValue] = []
-    @Published var mallOrders: [JSONValue] = []
-    @Published var loadingMoreOrders = false
-    @Published var ordersHasMore = true
-    @Published var mallOrdersHasMore = true
-    var orderPage = 1
-    var mallLastId = ""
+    @Published var orders: [JSONValue] = AppStore.cachedOrderHistory()
 
     @Published var selectedTab = 0
     @Published var showSettings = false
@@ -167,6 +161,12 @@ final class AppStore: ObservableObject {
 
     init() {
         token = UserDefaults.standard.string(forKey: "mcpToken") ?? ""
+    }
+
+    static func cachedOrderHistory() -> [JSONValue] {
+        guard let data = UserDefaults.standard.data(forKey: "orderHistoryCacheV1"),
+              let list = try? JSONDecoder().decode([JSONValue].self, from: data) else { return [] }
+        return list
     }
 
     func validateAndSaveToken(_ raw: String) async throws {
@@ -938,10 +938,28 @@ final class AppStore: ObservableObject {
         loadOrders()
     }
 
-    func fetchOrderPage(_ page: Int) async throws -> [JSONValue] {
-        let o = try await client.callTool(token: token, name: "order-list",
-            arguments: ["pageNum": .number(Double(page)), "pageSize": .number(10)])
+    // order-list 没有分页参数，官方固定只返回最近 10 单，传 pageNum/pageSize 会被忽略。
+    // 更早的订单靠本地历史慢慢攒：每次刷新把最近 10 单合并进本地记录去重保存。
+    func fetchRecentOrders() async throws -> [JSONValue] {
+        let o = try await client.callTool(token: token, name: "order-list", arguments: [:])
         return findArrays(o).max(by: { $0.count < $1.count }) ?? []
+    }
+
+    func mergeOrderHistory(_ fresh: [JSONValue]) -> [JSONValue] {
+        let freshIds = Set(fresh.map { parseOrder($0).orderId }.filter { !$0.isEmpty })
+        var merged = fresh
+        var seen = freshIds
+        for item in Self.cachedOrderHistory() {
+            let oid = parseOrder(item).orderId
+            guard !oid.isEmpty, !seen.contains(oid) else { continue }
+            seen.insert(oid)
+            merged.append(item)
+        }
+        merged = Array(merged.prefix(200))
+        if let data = try? JSONEncoder().encode(merged) {
+            UserDefaults.standard.set(data, forKey: "orderHistoryCacheV1")
+        }
+        return merged
     }
 
     func menuImage(forCoupon name: String, desc: String = "") -> String {
@@ -1045,68 +1063,8 @@ final class AppStore: ObservableObject {
 
     func loadOrders() {
         run {
-            self.orderPage = 1
-            self.orders = try await self.fetchOrderPage(1)
-            self.ordersHasMore = self.orders.count >= 10
-            self.mallLastId = ""
-            self.mallOrders = []
-            self.mallOrdersHasMore = true
-            await self.loadMallOrderPage()
-        }
-    }
-
-    func loadMallOrderPage() async {
-        guard mallOrdersHasMore else { return }
-        var args: [String: JSONValue] = ["size": .number(10)]
-        if !mallLastId.isEmpty { args["lastId"] = .string(mallLastId) }
-        guard let r = try? await client.callTool(token: token, name: "mall-order-list", arguments: args) else {
-            mallOrdersHasMore = false
-            return
-        }
-        let items = extractMallOrderItems(r)
-        let seen = Set(mallOrders.map { parseMallOrder($0).orderId }.filter { !$0.isEmpty })
-        let fresh = items.filter { item in
-            let oid = parseMallOrder(item).orderId
-            return oid.isEmpty || !seen.contains(oid)
-        }
-        mallOrders += fresh
-        if items.count < 10 || fresh.isEmpty {
-            mallOrdersHasMore = false
-        } else {
-            let next = parseMallOrder(items[items.count - 1]).orderId
-            if next.isEmpty || next == mallLastId {
-                mallOrdersHasMore = false
-            } else {
-                mallLastId = next
-            }
-        }
-    }
-
-    func loadMoreOrders() {
-        guard !loadingMoreOrders, ordersHasMore || mallOrdersHasMore else { return }
-        loadingMoreOrders = true
-        Task {
-            defer { loadingMoreOrders = false }
-            if ordersHasMore {
-                do {
-                    let next = try await fetchOrderPage(orderPage + 1)
-                    let seen = Set(orders.map { parseOrder($0).orderId }.filter { !$0.isEmpty })
-                    let fresh = next.filter { item in
-                        let oid = parseOrder(item).orderId
-                        return oid.isEmpty || !seen.contains(oid)
-                    }
-                    if fresh.isEmpty || next.count < 10 {
-                        ordersHasMore = false
-                    }
-                    if !fresh.isEmpty {
-                        orderPage += 1
-                        orders += fresh
-                    }
-                } catch {
-                    ordersHasMore = false
-                }
-            }
-            await loadMallOrderPage()
+            let fresh = try await self.fetchRecentOrders()
+            self.orders = self.mergeOrderHistory(fresh)
         }
     }
 
