@@ -1448,10 +1448,18 @@ struct MineView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(nickname)
                                 .font(.title2.bold())
-                            HStack(spacing: 5) {
-                                CoinStackIcon()
-                                Text(pointsText)
-                                    .font(.title3.bold())
+                            NavigationLink {
+                                LotteryView()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    CoinStackIcon()
+                                    Text(pointsText)
+                                        .font(.title3.bold())
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .foregroundStyle(.primary)
                             }
                         }
                         Spacer()
