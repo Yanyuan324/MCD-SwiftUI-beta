@@ -29,16 +29,13 @@ struct CouponAssistantView: View {
                 let key = rawId.isEmpty ? name : rawId
                 guard !seen.contains(key) else { continue }
                 seen.insert(key)
-                let begin = item.str(["beginTime", "startTime", "validStartTime", "startDate"])
-                let end = item.str(["endTime", "finishTime", "validEndTime", "endDate", "expireTime", "validityText"])
-                var time = item.str(["timeText", "dateText", "validText"])
-                if time.isEmpty && (!begin.isEmpty || !end.isEmpty) {
-                    time = begin.isEmpty ? end : (end.isEmpty ? begin : "\(begin) 至 \(end)")
-                }
+                let desc = item.str(["description", "desc", "subTitle", "subtitle", "ruleText", "useRule", "remark"])
+                let couponTimes = CouponFieldSupport.times(item, desc: desc)
+                let time = couponTimes.usable
                 out.append(ClaimableCouponItem(
                     id: "\(key)-\(i)",
                     name: name,
-                    desc: item.str(["description", "desc", "subTitle", "subtitle", "ruleText", "useRule", "remark"]),
+                    desc: desc,
                     timeText: time,
                     image: {
                         let direct = item.str(["imageUrl", "image", "imageURL", "imgUrl", "imgURL", "picUrl", "picURL",
