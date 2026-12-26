@@ -331,6 +331,9 @@ final class AppStore: ObservableObject {
             _ = store
             let r = try await self.client.callTool(token: self.token, name: "query-meals", arguments: self.toolArgs())
             self.meals = Self.parseMeals(r)
+            var imgCache = UserDefaults.standard.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
+            for m in self.meals where !m.image.isEmpty { imgCache[m.code] = normalizeImageURL(m.image) }
+            UserDefaults.standard.set(imgCache, forKey: "mealImageCache")
             if self.meals.isEmpty {
                 let msg = r.str(["message"])
                 let raw = r.dict["_text"]?.text ?? ""
