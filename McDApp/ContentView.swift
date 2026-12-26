@@ -147,6 +147,16 @@ struct Meal: Identifiable, Codable {
     var originalPrice: Double? = nil
 }
 
+// 绑在购物车餐品上的优惠券：算价/下单时按 coveredQuantity 拆成单独商品项传 couponId + couponCode。
+// 实测一张普通券的商品项 quantity=2 时服务端只认 1 件，剩余件数必须拆开按原价算；
+// 买一送一这类券 coveredQuantity=2，整组传给服务端。
+struct CouponBinding: Codable, Equatable {
+    let couponId: String
+    let couponCode: String
+    let name: String
+    var coveredQuantity: Int
+}
+
 struct CartItem: Identifiable, Codable {
     let id: String
     let meal: Meal
@@ -155,6 +165,27 @@ struct CartItem: Identifiable, Codable {
     var modification: JSONValue? = nil
     let specText: String
     let extraPrice: Double
+    // 可选是为了兼容旧版购物车缓存（没有这个字段也能解码）
+    var coupons: [CouponBinding]? = nil
+    var boundCoupons: [CouponBinding] { coupons ?? [] }
+    var couponCoveredQuantity: Int {
+        min(quantity, boundCoupons.reduce(0) { $0 + max(0, $1.coveredQuantity) })
+    }
+    var couponNamesText: String {
+        boundCoupons.map { $0.name }.joined(separator: "、")
+    }
+}
+
+// calculate-price 返回的真实算价（金额已从分换成元）
+struct CartQuote {
+    let key: String
+    let productPayable: Double
+    let payable: Double
+    let original: Double
+    let discount: Double
+    let deliveryFee: Double
+    let packingFee: Double
+    let enjoyedText: String
 }
 
 struct PayRequest: Identifiable {
@@ -180,6 +211,8 @@ struct StoreCoupon: Identifiable {
     var productCodes: [String] = []
     var productNames: [String] = []
     var tradeDateTime: String = ""
+    // 同一 couponId 的每一张券码都要留着，绑定算价时挑一张还没用过的
+    var couponCodes: [String] = []
 
     var expireText: String {
         CouponFieldSupport.datesInText(tradeDateTime).last ?? ""
@@ -198,17 +231,24 @@ struct StoreCoupon: Identifiable {
         if title.contains("免费") { return "免费" }
         return ""
     }
-    var asMyCoupon: MyCoupon {
+    var asMyCoupon: MyCoupon { asMyCoupon(code: couponCodes.first ?? "") }
+    func asMyCoupon(code: String) -> MyCoupon {
         MyCoupon(id: id, name: title, desc: productNames.joined(separator: "、"),
                  usableTime: tradeDateTime, expireTime: expireText, image: "",
-                 statusText: "", productCodes: productCodes, productNames: productNames)
+                 statusText: "", productCodes: productCodes, productNames: productNames,
+                 couponId: id, couponCode: code)
     }
 }
 
 @MainActor
 final class AppStore: ObservableObject {
     @Published var token: String {
-        didSet { UserDefaults.standard.set(token, forKey: "mcpToken"); client.reset() }
+        didSet {
+            UserDefaults.standard.set(token, forKey: "mcpToken")
+            client.reset()
+            cartQuote = nil
+            scheduleCartQuoteRefresh()
+        }
     }
     @Published var stores: [Store] = []
     @Published var selectedStore: Store? {
@@ -218,6 +258,8 @@ final class AppStore: ObservableObject {
             } else {
                 updateCurrentMealPeriod()
             }
+            // 换餐厅后旧算价作废，券绑定重新校验（用不了会自动解绑并提示）
+            scheduleCartQuoteRefresh()
         }
     }
     @Published var pickupReservation: ReservationSelection?
@@ -265,6 +307,7 @@ final class AppStore: ObservableObject {
         payURL = nil
         lastOrderedFingerprint = nil
         scheduleMealPeriodMonitoring()
+        scheduleCartQuoteRefresh()
         loadMenu()
     }
     func reservationWindows() -> [ReservationWindow] {
@@ -312,11 +355,21 @@ final class AppStore: ObservableObject {
     @Published var meals: [Meal] = []
     @Published var categoryImages: [String: String] = [:]
     @Published var pickupCartItems: [CartItem] = [] {
-        didSet { Self.saveCart(pickupCartItems, key: "pickupCartCacheV1") }
+        didSet {
+            Self.saveCart(pickupCartItems, key: "pickupCartCacheV1")
+            if !isDelivery { scheduleCartQuoteRefresh() }
+        }
     }
     @Published var deliveryCartItems: [CartItem] = [] {
-        didSet { Self.saveCart(deliveryCartItems, key: "deliveryCartCacheV1") }
+        didSet {
+            Self.saveCart(deliveryCartItems, key: "deliveryCartCacheV1")
+            if isDelivery { scheduleCartQuoteRefresh() }
+        }
     }
+    @Published var cartQuote: CartQuote?
+    @Published var cartQuoteLoading = false
+    var cartQuoteTask: Task<Void, Never>?
+    var cartQuoteGeneration = 0
     var cartItems: [CartItem] {
         get { isDelivery ? deliveryCartItems : pickupCartItems }
         set {
@@ -354,7 +407,12 @@ final class AppStore: ObservableObject {
     }
     @Published var showSettings = false
     @Published var isDelivery = false {
-        didSet { if oldValue != isDelivery { scheduleMealPeriodMonitoring() } }
+        didSet {
+            if oldValue != isDelivery {
+                scheduleMealPeriodMonitoring()
+                scheduleCartQuoteRefresh()
+            }
+        }
     }
     @Published var creatingOrder = false
     @Published var payReturnRefreshToken = 0
@@ -706,7 +764,8 @@ final class AppStore: ObservableObject {
             if valid {
                 kept.append(CartItem(id: item.id, meal: meal, quantity: item.quantity,
                                      roundList: item.roundList, modification: item.modification,
-                                     specText: item.specText, extraPrice: item.extraPrice))
+                                     specText: item.specText, extraPrice: item.extraPrice,
+                                     coupons: item.boundCoupons))
             } else {
                 removed.append(item.meal.name)
             }
@@ -736,11 +795,45 @@ final class AppStore: ObservableObject {
 
     var cartCount: Int { cartItems.reduce(0) { $0 + $1.quantity } }
     var cartHasMissingPrice: Bool { cartItems.contains { $0.meal.price == nil } }
-    var cartTotal: Double {
+    var cartLocalTotal: Double {
         let total = cartItems.reduce(Decimal(0)) { sum, item in
             sum + ((Decimal(string: String(item.meal.price ?? 0)) ?? 0) + (Decimal(string: String(item.extraPrice)) ?? 0)) * Decimal(item.quantity)
         }
         return NSDecimalNumber(decimal: total).doubleValue
+    }
+    // 底部/结算显示真实算价的商品应付（不含配送/打包费，结算页另行列出）；
+    // 算价还没回来或购物车已变时先显示本地菜单价合计
+    var freshCartQuote: CartQuote? {
+        guard let cartQuote, cartQuote.key == cartQuoteKey else { return nil }
+        return cartQuote
+    }
+    var cartTotal: Double { freshCartQuote?.productPayable ?? cartLocalTotal }
+    var cartBoundCouponCodes: Set<String> {
+        Set((pickupCartItems + deliveryCartItems).flatMap { $0.boundCoupons.map { $0.couponCode } })
+    }
+    // 数量变少时先砍掉超出件数的券绑定（从最后一张开始），避免一张券罩住不存在的件数
+    static func prunedCoupons(_ coupons: [CouponBinding], quantity: Int) -> [CouponBinding] {
+        var remaining = quantity
+        var out: [CouponBinding] = []
+        for var binding in coupons {
+            guard remaining > 0 else { break }
+            binding.coveredQuantity = min(binding.coveredQuantity, remaining)
+            if binding.coveredQuantity > 0 {
+                out.append(binding)
+                remaining -= binding.coveredQuantity
+            }
+        }
+        return out
+    }
+    func setCartQuantity(itemID: String, quantity: Int) {
+        guard let i = cartItems.firstIndex(where: { $0.id == itemID }) else { return }
+        if quantity <= 0 {
+            cartItems.remove(at: i)
+        } else {
+            cartItems[i].quantity = min(20, quantity)
+            cartItems[i].coupons = Self.prunedCoupons(cartItems[i].boundCoupons,
+                                                     quantity: cartItems[i].quantity)
+        }
     }
     static func itemsTotal(_ items: [CartItem]) -> Double {
         let total = items.reduce(Decimal(0)) { sum, item in
@@ -760,6 +853,7 @@ final class AppStore: ObservableObject {
             cartItems.removeAll { $0.id == meal.code }
         } else if let i = cartItems.firstIndex(where: { $0.id == meal.code }) {
             cartItems[i].quantity = qty
+            cartItems[i].coupons = Self.prunedCoupons(cartItems[i].boundCoupons, quantity: qty)
         } else {
             cartItems.append(CartItem(id: meal.code, meal: meal, quantity: qty, roundList: nil, specText: "", extraPrice: 0))
         }
@@ -798,12 +892,20 @@ final class AppStore: ObservableObject {
         prefetchExactMealImages(choiceItems)
         return rounds
     }
-    func addSpecItem(meal: Meal, quantity: Int, roundList: JSONValue?, modification: JSONValue? = nil, specText: String, extraPrice: Double) {
+    func addSpecItem(meal: Meal, quantity: Int, roundList: JSONValue?, modification: JSONValue? = nil,
+                     specText: String, extraPrice: Double, coupon: CouponBinding? = nil) {
         let id = meal.code + "|" + specText
         if let i = cartItems.firstIndex(where: { $0.id == id }) {
-            cartItems[i].quantity += quantity
+            cartItems[i].quantity = min(20, cartItems[i].quantity + quantity)
+            if let coupon, !cartItems[i].boundCoupons.contains(where: { $0.couponCode == coupon.couponCode }) {
+                cartItems[i].coupons = cartItems[i].boundCoupons + [coupon]
+            }
+            cartItems[i].coupons = Self.prunedCoupons(cartItems[i].boundCoupons,
+                                                     quantity: cartItems[i].quantity)
         } else {
-            cartItems.append(CartItem(id: id, meal: meal, quantity: quantity, roundList: roundList, modification: modification, specText: specText, extraPrice: extraPrice))
+            cartItems.append(CartItem(id: id, meal: meal, quantity: quantity, roundList: roundList,
+                                      modification: modification, specText: specText, extraPrice: extraPrice,
+                                      coupons: coupon.map { [$0] }))
         }
     }
     // 购物车里改规格：替换原项（位置不变）；改成和已有项同规格时合并数量
@@ -815,13 +917,20 @@ final class AppStore: ObservableObject {
                         modification: modification, specText: specText, extraPrice: extraPrice)
             return
         }
+        let oldCoupons = cartItems[oldIdx].boundCoupons
         if id != oldID, let dupIdx = cartItems.firstIndex(where: { $0.id == id }) {
             cartItems[dupIdx].quantity = min(20, cartItems[dupIdx].quantity + quantity)
+            var merged = cartItems[dupIdx].boundCoupons
+            for binding in oldCoupons where !merged.contains(where: { $0.couponCode == binding.couponCode }) {
+                merged.append(binding)
+            }
+            cartItems[dupIdx].coupons = Self.prunedCoupons(merged, quantity: cartItems[dupIdx].quantity)
             cartItems.remove(at: oldIdx)
             return
         }
         cartItems[oldIdx] = CartItem(id: id, meal: meal, quantity: quantity, roundList: roundList,
-                                     modification: modification, specText: specText, extraPrice: extraPrice)
+                                     modification: modification, specText: specText, extraPrice: extraPrice,
+                                     coupons: Self.prunedCoupons(oldCoupons, quantity: quantity))
     }
 
     private func run(_ work: @escaping () async throws -> Void) {
@@ -995,15 +1104,20 @@ final class AppStore: ObservableObject {
                     if !code.isEmpty && !codes.contains(code) { codes.append(code) }
                     if !name.isEmpty && !names.contains(name) { names.append(name) }
                 }
+                let couponCode = item.str(["couponCode", "code"])
                 if let i = indexByID[id] {
                     out[i].count += 1
                     for code in codes where !out[i].productCodes.contains(code) { out[i].productCodes.append(code) }
                     for name in names where !out[i].productNames.contains(name) { out[i].productNames.append(name) }
+                    if !couponCode.isEmpty && !out[i].couponCodes.contains(couponCode) {
+                        out[i].couponCodes.append(couponCode)
+                    }
                 } else {
                     indexByID[id] = out.count
                     out.append(StoreCoupon(id: id, title: title, count: 1,
                                            productCodes: codes, productNames: names,
-                                           tradeDateTime: item.str(["tradeDateTime"])))
+                                           tradeDateTime: item.str(["tradeDateTime"]),
+                                           couponCodes: couponCode.isEmpty ? [] : [couponCode]))
                 }
             }
             if !out.isEmpty { break }
@@ -1012,12 +1126,20 @@ final class AppStore: ObservableObject {
     }
 
     func useStoreCoupon(_ coupon: StoreCoupon) async {
+        // 同组多张券挑一张还没绑进购物车的券码，避免同一张券重复绑定
+        guard let code = coupon.couponCodes.first(where: { !cartBoundCouponCodes.contains($0) }) else {
+            autoClaimText = coupon.couponCodes.isEmpty
+                ? "这张券没拿到券码，先不加啦"
+                : "「\(coupon.title)」已经用在购物车里啦"
+            return
+        }
+        let myCoupon = coupon.asMyCoupon(code: code)
         if meals.isEmpty {
-            await useCoupon(coupon.asMyCoupon)
-        } else if mealForCoupon(coupon.asMyCoupon) == nil {
+            await useCoupon(myCoupon)
+        } else if mealForCoupon(myCoupon) == nil {
             autoClaimText = "这张券对应的餐品当前菜单没有，先不加啦"
         } else {
-            await addCouponProduct(coupon.asMyCoupon)
+            await addCouponProduct(myCoupon)
         }
     }
 
@@ -1231,11 +1353,17 @@ final class AppStore: ObservableObject {
                                 oldTotal: Double, newTotal: Double) {
         for item in items {
             if let i = deliveryCartItems.firstIndex(where: { $0.id == item.id }) {
-                deliveryCartItems[i].quantity += item.quantity
+                deliveryCartItems[i].quantity = min(20, deliveryCartItems[i].quantity + item.quantity)
+                var merged = deliveryCartItems[i].boundCoupons
+                for binding in item.boundCoupons where !merged.contains(where: { $0.couponCode == binding.couponCode }) {
+                    merged.append(binding)
+                }
+                deliveryCartItems[i].coupons = Self.prunedCoupons(merged, quantity: deliveryCartItems[i].quantity)
             } else {
                 deliveryCartItems.append(item)
             }
         }
+        scheduleCartQuoteRefresh()
         let diff = newTotal - oldTotal
         if abs(diff) >= 0.01 {
             // 价格变动不弹窗，用底部金额动画 + 差价徽标表现
@@ -1269,7 +1397,12 @@ final class AppStore: ObservableObject {
         var candidate: [CartItem] = []
         func addCandidate(_ item: CartItem) {
             if let i = candidate.firstIndex(where: { $0.id == item.id }) {
-                candidate[i].quantity += item.quantity
+                candidate[i].quantity = min(20, candidate[i].quantity + item.quantity)
+                var merged = candidate[i].boundCoupons
+                for binding in item.boundCoupons where !merged.contains(where: { $0.couponCode == binding.couponCode }) {
+                    merged.append(binding)
+                }
+                candidate[i].coupons = Self.prunedCoupons(merged, quantity: candidate[i].quantity)
             } else {
                 candidate.append(item)
             }
@@ -1299,7 +1432,8 @@ final class AppStore: ObservableObject {
                     issues.append("「\(meal.name)」外卖这边没有特制（\(originalTokens.joined(separator: "、"))），会按普通款加入")
                 }
                 addCandidate(CartItem(id: meal.code, meal: meal, quantity: item.quantity,
-                                      roundList: nil, specText: "", extraPrice: 0))
+                                      roundList: nil, specText: "", extraPrice: 0,
+                                      coupons: item.boundCoupons))
                 matched += item.quantity
                 continue
             }
@@ -1388,7 +1522,8 @@ final class AppStore: ObservableObject {
                                   meal: meal, quantity: item.quantity,
                                   roundList: arr.isEmpty ? nil : .array(arr),
                                   modification: topPayload,
-                                  specText: specText, extraPrice: extra))
+                                  specText: specText, extraPrice: extra,
+                                  coupons: item.boundCoupons))
             matched += item.quantity
         }
         let oldTotal = Self.itemsTotal(pickupCartItems.filter { !unmatched.contains($0.meal.name) })
@@ -1514,6 +1649,7 @@ final class AppStore: ObservableObject {
             }
             loadStoreCoupons(force: true)
             await applyPendingCouponIfNeeded()
+            scheduleCartQuoteRefresh()
         }
     }
 
@@ -1798,6 +1934,33 @@ final class AppStore: ObservableObject {
 
     func addCouponProduct(_ coupon: MyCoupon) async {
         guard !applyingCoupon else { return }
+        // 订单券不能绑到商品上（实测会把商品吞掉），它靠服务端在算价时自动立减，
+        // 这里只刷新真实算价让价格变化看得见
+        if coupon.isOrderCoupon {
+            if (isDelivery && !coupon.canUseDelivery) || (!isDelivery && !coupon.canUseInStore) {
+                autoClaimText = "「\(coupon.name)」是\(coupon.channelText)的，切到对应方式再用"
+                return
+            }
+            if cartItems.isEmpty {
+                autoClaimText = "先选餐品，「\(coupon.name)」结算时自动立减"
+            } else {
+                await refreshCartQuote()
+                if let quote = freshCartQuote, quote.discount > 0 {
+                    autoClaimText = "已按「\(coupon.name)」算价，已优惠 \(formatPrice(quote.discount))，应付 \(formatPrice(quote.payable))"
+                } else {
+                    autoClaimText = "「\(coupon.name)」还没达到使用条件，结算时自动立减"
+                }
+            }
+            return
+        }
+        if !coupon.couponCode.isEmpty && cartBoundCouponCodes.contains(coupon.couponCode) {
+            autoClaimText = "「\(coupon.name)」已经用在购物车里啦"
+            return
+        }
+        if (isDelivery && !coupon.canUseDelivery) || (!isDelivery && !coupon.canUseInStore) {
+            autoClaimText = "「\(coupon.name)」是\(coupon.channelText)的，切到对应方式再用"
+            return
+        }
         guard let meal = mealForCoupon(coupon) else {
             let target = couponClean(coupon.name)
             if target.count < 2 {
@@ -1826,8 +1989,24 @@ final class AppStore: ObservableObject {
             errorText = "对应商品规格加载失败：\(error.localizedDescription)"
             return
         }
+        // 真正把券绑到这件餐品上，算价/下单时传 couponId + couponCode
+        let binding: CouponBinding? = (!coupon.couponId.isEmpty && !coupon.couponCode.isEmpty)
+            ? CouponBinding(couponId: coupon.couponId, couponCode: coupon.couponCode,
+                            name: coupon.name, coveredQuantity: quantity)
+            : nil
         if rounds.isEmpty && mealModificationCache[meal.code] == nil {
-            setPlainQuantity(meal, min(20, plainQuantity(meal) + quantity))
+            if let i = cartItems.firstIndex(where: { $0.id == meal.code }) {
+                cartItems[i].quantity = min(20, cartItems[i].quantity + quantity)
+                if let binding {
+                    cartItems[i].coupons = cartItems[i].boundCoupons + [binding]
+                }
+                cartItems[i].coupons = Self.prunedCoupons(cartItems[i].boundCoupons,
+                                                         quantity: cartItems[i].quantity)
+            } else {
+                cartItems.append(CartItem(id: meal.code, meal: meal, quantity: quantity,
+                                          roundList: nil, specText: "", extraPrice: 0,
+                                          coupons: binding.map { [$0] }))
+            }
         } else {
             let picks = MealDetailView.defaultPicks(rounds)
             var arr: [JSONValue] = []
@@ -1863,9 +2042,22 @@ final class AppStore: ObservableObject {
             addSpecItem(meal: meal, quantity: quantity,
                         roundList: arr.isEmpty ? nil : .array(arr),
                         modification: topPayload,
-                        specText: specParts.joined(separator: "、"), extraPrice: extra)
+                        specText: specParts.joined(separator: "、"), extraPrice: extra,
+                        coupon: binding)
         }
-        autoClaimText = "已加购物车：\(meal.name) ×\(quantity)"
+        // 立即真实算价：券在这家店/当前方式用不了会被自动解绑并提示，餐品保留
+        let removed = await refreshCartQuote()
+        if let binding, removed.contains(binding.couponCode) {
+            autoClaimText = "「\(coupon.name)」在这家餐厅用不了，已加购物车按原价：\(meal.name) ×\(quantity)"
+        } else if binding == nil {
+            autoClaimText = "已加购物车：\(meal.name) ×\(quantity)（这张券没拿到券码，价格没变）"
+        } else if let quote = freshCartQuote {
+            autoClaimText = quote.discount > 0
+                ? "已用券加购物车：\(meal.name) ×\(quantity)，已优惠 \(formatPrice(quote.discount))，应付 \(formatPrice(quote.payable))"
+                : "已用券加购物车：\(meal.name) ×\(quantity)，应付 \(formatPrice(quote.payable))"
+        } else {
+            autoClaimText = "已用券加购物车：\(meal.name) ×\(quantity)，结算时按券价算"
+        }
     }
 
     static func parseMeals(_ root: JSONValue) -> [Meal] {
@@ -1997,18 +2189,205 @@ final class AppStore: ObservableObject {
         return out
     }
 
-    private func orderArgs() -> [String: JSONValue] {
+    // 算价/下单参数：绑了券的件数拆成单独商品项传 couponId + couponCode，
+    // 没绑券的剩余件数按原价。excluding/only 用于校验时隔离出用不了的券。
+    private func orderArgs(excludingCouponCodes: Set<String> = [],
+                           onlyCouponCode: String? = nil) -> [String: JSONValue] {
         var args = toolArgs()
-        args["items"] = .array(cartItems.map { item in
+        var items: [JSONValue] = []
+        for item in cartItems {
+            func makeItem(quantity: Int, binding: CouponBinding?) -> JSONValue {
                 var obj: [String: JSONValue] = [
                     "productCode": .string(item.meal.code),
-                    "quantity": .number(Double(item.quantity))
+                    "quantity": .number(Double(quantity))
                 ]
                 if let rl = item.roundList { obj["roundList"] = rl }
                 if let mod = item.modification { obj["modification"] = mod }
+                if let binding {
+                    obj["couponId"] = .string(binding.couponId)
+                    obj["couponCode"] = .string(binding.couponCode)
+                }
                 return .object(obj)
-            })
+            }
+            var remaining = item.quantity
+            for binding in item.boundCoupons {
+                guard remaining > 0 else { break }
+                if excludingCouponCodes.contains(binding.couponCode) { continue }
+                if let onlyCouponCode, binding.couponCode != onlyCouponCode { continue }
+                let covered = min(max(0, binding.coveredQuantity), remaining)
+                guard covered > 0 else { continue }
+                items.append(makeItem(quantity: covered, binding: binding))
+                remaining -= covered
+            }
+            if remaining > 0 {
+                items.append(makeItem(quantity: remaining, binding: nil))
+            }
+        }
+        args["items"] = .array(items)
         return args
+    }
+
+    // 当前购物车+餐厅+方式+预约的算价指纹，算价结果对不上就不显示旧价格
+    var cartQuoteKey: String {
+        let items = cartItems.map { item in
+            let coupons = item.boundCoupons
+                .map { "\($0.couponCode)x\($0.coveredQuantity)" }.joined(separator: "+")
+            return "\(item.id)x\(item.quantity)|\(item.specText)|\(coupons)"
+        }.joined(separator: ",")
+        return [String(token.hashValue), selectedStore?.storeCode ?? "",
+                selectedStore?.beCode ?? "", isDelivery ? "delivery" : "pickup",
+                reservationDate.map(Self.reservationArgumentText) ?? "", items]
+            .joined(separator: "|")
+    }
+
+    func scheduleCartQuoteRefresh() {
+        cartQuoteTask?.cancel()
+        cartQuoteTask = nil
+        guard selectedStore != nil, !cartItems.isEmpty, !cartHasMissingPrice,
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if cartItems.isEmpty { cartQuote = nil }
+            return
+        }
+        cartQuoteTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshCartQuote()
+        }
+    }
+
+    private struct QuoteAttempt {
+        var quote: CartQuote?
+        var message: String = ""
+    }
+
+    private func calculateQuote(excludingCouponCodes: Set<String> = [],
+                                onlyCouponCode: String? = nil,
+                                key: String) async -> QuoteAttempt {
+        do {
+            let r = try await client.callTool(
+                token: token, name: "calculate-price",
+                arguments: orderArgs(excludingCouponCodes: excludingCouponCodes,
+                                     onlyCouponCode: onlyCouponCode))
+            applyTakeWays(r)
+            let code = r.dict["code"]?.number
+            let success: Bool
+            if case .bool(let b) = r.dict["success"] ?? .null { success = b }
+            else { success = (code == nil || code == 200) }
+            guard success, code == nil || code == 200 else {
+                let msg = r.str(["message", "msg"])
+                return QuoteAttempt(quote: nil,
+                                    message: msg.isEmpty ? "算价失败" : msg)
+            }
+            let data = r.dict["data"] ?? r
+            func fen(_ keys: [String]) -> Double? {
+                data.field(keys)?.number.map { $0 / 100 }
+            }
+            guard let payable = fen(["price"]) else {
+                return QuoteAttempt(quote: nil, message: "算价完成，但没解析出金额")
+            }
+            let enjoyed = data.dict["enjoyed"] ?? .null
+            let enjoyedName = enjoyed.str(["promotionName", "name", "title"])
+            let enjoyedDiscount = enjoyed.field(["realDiscount"])?.number ?? 0
+            let enjoyedText = enjoyedName.isEmpty ? ""
+                : (enjoyedDiscount > 0 ? "\(enjoyedName) -\(formatPrice(enjoyedDiscount))" : enjoyedName)
+            return QuoteAttempt(quote: CartQuote(
+                key: key,
+                productPayable: fen(["productPrice"]) ?? payable,
+                payable: payable,
+                original: fen(["originalPrice"]) ?? payable,
+                discount: fen(["discount"]) ?? 0,
+                deliveryFee: fen(["deliveryPrice"]) ?? 0,
+                packingFee: fen(["packingPrice"]) ?? 0,
+                enjoyedText: enjoyedText))
+        } catch {
+            return QuoteAttempt(quote: nil, message: error.localizedDescription)
+        }
+    }
+
+    // 真实算价并校验券绑定。返回被解绑的券码。
+    // 算价失败时先试不带券：不带券能算，说明是券的问题，逐张隔离出用不了的解绑并提示，
+    // 餐品保留按原价，不让一张坏券堵住整个结算；不带券也失败则保留绑定（多半是网络/门店问题）。
+    @discardableResult
+    func refreshCartQuote() async -> Set<String> {
+        cartQuoteTask?.cancel()
+        cartQuoteTask = nil
+        guard selectedStore != nil, !cartItems.isEmpty, !cartHasMissingPrice,
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if cartItems.isEmpty { cartQuote = nil }
+            return []
+        }
+        cartQuoteGeneration += 1
+        let generation = cartQuoteGeneration
+        let key = cartQuoteKey
+        cartQuoteLoading = true
+        defer { if generation == cartQuoteGeneration { cartQuoteLoading = false } }
+        let attempt = await calculateQuote(key: key)
+        guard generation == cartQuoteGeneration else { return [] }
+        if let quote = attempt.quote {
+            if cartQuoteKey == key { cartQuote = quote }
+            return []
+        }
+        let bindings = cartItems.flatMap { $0.boundCoupons }
+        guard !bindings.isEmpty else {
+            if cartQuoteKey == key { cartQuote = nil }
+            return []
+        }
+        let allCodes = Set(bindings.map { $0.couponCode })
+        let noCoupon = await calculateQuote(excludingCouponCodes: allCodes, key: key)
+        guard generation == cartQuoteGeneration else { return [] }
+        guard noCoupon.quote != nil else {
+            if cartQuoteKey == key { cartQuote = nil }
+            return []
+        }
+        // 逐张单独试，找出本身就用不了的
+        var invalid: Set<String> = []
+        for binding in bindings {
+            let single = await calculateQuote(onlyCouponCode: binding.couponCode, key: key)
+            guard generation == cartQuoteGeneration else { return [] }
+            if single.quote == nil { invalid.insert(binding.couponCode) }
+        }
+        // 单独都能用、合起来不行（叠加冲突）：从最后一张开始逐张解绑直到能算
+        var finalQuote: CartQuote? = invalid.count == bindings.count ? noCoupon.quote : nil
+        if invalid.count < bindings.count {
+            let retry = await calculateQuote(excludingCouponCodes: invalid, key: key)
+            guard generation == cartQuoteGeneration else { return [] }
+            if let quote = retry.quote {
+                finalQuote = quote
+            } else {
+                var excluded = invalid
+                for binding in bindings.reversed() where !excluded.contains(binding.couponCode) {
+                    excluded.insert(binding.couponCode)
+                    let next = await calculateQuote(excludingCouponCodes: excluded, key: key)
+                    guard generation == cartQuoteGeneration else { return [] }
+                    if let quote = next.quote { finalQuote = quote; break }
+                }
+                invalid = excluded
+            }
+        }
+        guard !invalid.isEmpty else { return [] }
+        let removedNames = bindings.filter { invalid.contains($0.couponCode) }.map { $0.name }
+        cartItems = cartItems.map { item in
+            var copy = item
+            copy.coupons = item.boundCoupons.filter { !invalid.contains($0.couponCode) }
+            return copy
+        }
+        cartQuoteTask?.cancel()
+        cartQuoteTask = nil
+        if let finalQuote {
+            // 解绑后购物车指纹变了，把算价结果挂到新指纹上直接显示
+            cartQuote = CartQuote(key: cartQuoteKey,
+                                  productPayable: finalQuote.productPayable,
+                                  payable: finalQuote.payable,
+                                  original: finalQuote.original,
+                                  discount: finalQuote.discount,
+                                  deliveryFee: finalQuote.deliveryFee,
+                                  packingFee: finalQuote.packingFee,
+                                  enjoyedText: finalQuote.enjoyedText)
+        } else {
+            scheduleCartQuoteRefresh()
+        }
+        autoClaimText = "「\(removedNames.joined(separator: "、"))」在当前餐厅/方式用不了，已解除绑定，餐品保留原价"
+        return invalid
     }
 
     func applyTakeWays(_ r: JSONValue) {
@@ -2030,7 +2409,7 @@ final class AppStore: ObservableObject {
 
     static func amountText(_ r: JSONValue) -> String? {
         let data = r.dict["data"] ?? r
-        if let fen = data.field(["price"])?.number, fen > 0 {
+        if let fen = data.field(["price"])?.number, fen >= 0 {
             return formatPrice(fen / 100)
         }
         let yuan = data.str(["realTotalAmount", "payAmount", "totalAmount"])
@@ -2040,19 +2419,20 @@ final class AppStore: ObservableObject {
 
     func calculate() {
         run {
-            let r = try await self.client.callTool(token: self.token, name: "calculate-price", arguments: self.orderArgs())
-            self.applyTakeWays(r)
-            if let amount = Self.amountText(r) {
-                self.priceText = "应付金额：\(amount)"
+            await self.refreshCartQuote()
+            if let quote = self.freshCartQuote {
+                self.priceText = "应付金额：\(formatPrice(quote.payable))"
+                    + (quote.discount > 0 ? "（已优惠 \(formatPrice(quote.discount))）" : "")
             } else {
-                let msg = r.str(["message"])
-                self.priceText = (msg.isEmpty || msg == "请求成功") ? "算价完成，但没解析出金额" : "算价失败：\(msg)"
+                self.priceText = "算价失败，检查网络或餐厅状态再试"
             }
         }
     }
 
     var cartFingerprint: String {
-        let items = cartItems.map { "\($0.id)x\($0.quantity)" }.sorted().joined(separator: ",")
+        let items = cartItems.map {
+            "\($0.id)x\($0.quantity)|\($0.boundCoupons.map { $0.couponCode }.joined(separator: "+"))"
+        }.sorted().joined(separator: ",")
         return [selectedStore?.storeCode ?? "", isDelivery ? "delivery" : takeWayCode,
                 selectedAddress?.id ?? "",
                 reservationDate.map(Self.reservationArgumentText) ?? "", items].joined(separator: "|")
@@ -2074,8 +2454,12 @@ final class AppStore: ObservableObject {
         creatingOrder = true
         run {
             defer { self.creatingOrder = false }
-            let calc = try await self.client.callTool(token: self.token, name: "calculate-price", arguments: self.orderArgs())
-            self.applyTakeWays(calc)
+            // 下单前真实算价校验券绑定：用不了的券先解绑，算价都过不了就不创建订单
+            await self.refreshCartQuote()
+            guard let quote = self.freshCartQuote else {
+                self.priceText = "算价没通过，先检查餐厅/网络或购物车餐品再下单"
+                return
+            }
             var args = self.orderArgs()
             if self.isDelivery {
                 if let addr = self.selectedAddress { args["addressId"] = .string(addr.id) }
@@ -2100,7 +2484,7 @@ final class AppStore: ObservableObject {
                 self.errorText = nil
                 let payOrderId = orderId.isEmpty ? orderIdFromPayURL(url) : orderId
                 openMcdCashier(orderId: payOrderId, onOpened: { self.markPayJump() }) { self.payRequest = PayRequest(url: url) }
-                let amount = Self.amountText(r) ?? Self.amountText(calc) ?? ""
+                let amount = Self.amountText(r) ?? formatPrice(quote.payable)
                 self.priceText = "订单已创建" + (orderId.isEmpty ? "" : "（订单号 \(orderId)）") + (amount.isEmpty ? "" : "，应付 \(amount)") + "。请在 15 分钟内付款，超时订单失效。"
             } else {
                 let msg = r.str(["message"])
@@ -3792,6 +4176,11 @@ struct MenuView: View {
                                                     .foregroundStyle(.secondary).lineLimit(2)
                                                     .fixedSize(horizontal: false, vertical: true)
                                             }
+                                            if !item.boundCoupons.isEmpty {
+                                                Text("已用券：\(item.couponNamesText)")
+                                                    .font(.caption.bold()).foregroundStyle(.orange)
+                                                    .lineLimit(1)
+                                            }
                                             HStack(spacing: 8) {
                                                 Text(item.meal.price == nil ? "价格待确认"
                                                      : formatPrice((item.meal.price ?? 0) + item.extraPrice))
@@ -3811,13 +4200,9 @@ struct MenuView: View {
                                         HStack(spacing: 8) {
                                             Button {
                                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                                let qty = item.quantity - 1
-                                                if qty <= 0 {
-                                                    store.cartItems.removeAll { $0.id == item.id }
-                                                    if store.cartItems.isEmpty { showSelected = false }
-                                                } else if let i = store.cartItems.firstIndex(where: { $0.id == item.id }) {
-                                                    store.cartItems[i].quantity = qty
-                                                }
+                                                store.setCartQuantity(itemID: item.id,
+                                                                      quantity: item.quantity - 1)
+                                                if store.cartItems.isEmpty { showSelected = false }
                                             } label: {
                                                 Image(systemName: "minus.circle").font(.title3)
                                                     .frame(width: 22, height: 22)
@@ -3827,9 +4212,8 @@ struct MenuView: View {
                                                 .frame(minWidth: 18, minHeight: 22)
                                             Button {
                                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                                if let i = store.cartItems.firstIndex(where: { $0.id == item.id }) {
-                                                    store.cartItems[i].quantity = min(20, item.quantity + 1)
-                                                }
+                                                store.setCartQuantity(itemID: item.id,
+                                                                      quantity: item.quantity + 1)
                                             } label: {
                                                 Image(systemName: "plus.circle.fill").font(.title3).foregroundStyle(.orange)
                                                     .frame(width: 22, height: 22)
@@ -3884,7 +4268,13 @@ struct MenuView: View {
                                             .transition(.move(edge: .bottom).combined(with: .opacity))
                                     }
                                 }
-                                Text("已选 \(store.cartCount) 件")
+                                Text(store.freshCartQuote.map { quote in
+                                    quote.discount > 0
+                                        ? "已选 \(store.cartCount) 件 · 已优惠 \(formatPrice(quote.discount))"
+                                        : "已选 \(store.cartCount) 件"
+                                } ?? (store.cartQuoteLoading && store.cartCount > 0
+                                      ? "已选 \(store.cartCount) 件 · 算价中…"
+                                      : "已选 \(store.cartCount) 件"))
                                     .font(.caption).foregroundStyle(.secondary)
                                     .monospacedDigit()
                                     .contentTransition(.numericText())
@@ -5091,6 +5481,10 @@ struct CartView: View {
                             if !item.specText.isEmpty {
                                 Text(item.specText).font(.caption).foregroundStyle(.secondary)
                             }
+                            if !item.boundCoupons.isEmpty {
+                                Text("已用券：\(item.couponNamesText)")
+                                    .font(.caption.bold()).foregroundStyle(.orange)
+                            }
                             Button { editingItem = item } label: {
                                 Text("改规格")
                                     .font(.caption).foregroundStyle(.black)
@@ -5164,11 +5558,56 @@ struct CartView: View {
                 }
                 }
                 Section {
-                    HStack {
-                        Text("合计")
-                        Spacer()
-                        Text(store.cartHasMissingPrice ? "价格待确认" : formatPrice(store.cartTotal))
-                            .font(.headline).foregroundStyle(.orange).monospacedDigit()
+                    if let quote = store.freshCartQuote {
+                        HStack {
+                            Text("商品应付")
+                            Spacer()
+                            Text(formatPrice(quote.productPayable)).monospacedDigit()
+                        }
+                        if quote.deliveryFee > 0 {
+                            HStack {
+                                Text("配送费")
+                                Spacer()
+                                Text(formatPrice(quote.deliveryFee)).monospacedDigit()
+                            }
+                        }
+                        if quote.packingFee > 0 {
+                            HStack {
+                                Text("打包费")
+                                Spacer()
+                                Text(formatPrice(quote.packingFee)).monospacedDigit()
+                            }
+                        }
+                        if quote.discount > 0 {
+                            HStack {
+                                Text("已优惠")
+                                Spacer()
+                                Text("-\(formatPrice(quote.discount))")
+                                    .foregroundStyle(.orange).monospacedDigit()
+                            }
+                        }
+                        if !quote.enjoyedText.isEmpty {
+                            Text(quote.enjoyedText).font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Text("合计应付")
+                            Spacer()
+                            Text(formatPrice(quote.payable))
+                                .font(.headline).foregroundStyle(.orange).monospacedDigit()
+                        }
+                    } else {
+                        HStack {
+                            Text("合计")
+                            Spacer()
+                            Text(store.cartHasMissingPrice ? "价格待确认" : formatPrice(store.cartTotal))
+                                .font(.headline).foregroundStyle(.orange).monospacedDigit()
+                        }
+                        if store.cartQuoteLoading && !store.cartItems.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("真实算价中…").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     if let text = store.priceText {
                         Text(text)
@@ -5211,6 +5650,7 @@ struct CartView: View {
             .sheet(item: $store.payRequest) { req in
                 PaySheetView(url: req.url)
             }
+            .task { await store.refreshCartQuote() }
         }
     }
 }
