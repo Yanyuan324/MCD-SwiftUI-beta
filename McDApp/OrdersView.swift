@@ -296,7 +296,6 @@ struct OrderDetailView: View {
     @State private var detail: JSONValue?
     @State private var loading = false
     @State private var showCancelConfirm = false
-    @State private var showH5Pay = false
     @Environment(\.dismiss) var dismiss
 
     var d: JSONValue {
@@ -426,12 +425,6 @@ struct OrderDetailView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal, 12)
 
-                if order.isPendingPay || status.contains("待支付") || status.contains("未支付") {
-                    Button("H5支付（测试）") { showH5Pay = true }
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                }
             }
             .padding(.vertical, 12)
         }
@@ -462,11 +455,6 @@ struct OrderDetailView: View {
             .background(.bar)
         }
         .sheet(item: $store.payRequest) { req in PaySheetView(url: req.url) }
-        .sheet(isPresented: $showH5Pay) {
-            if let u = store.h5PayURL(orderId: order.orderId, detail: detail) {
-                H5PaySheetView(url: u)
-            }
-        }
         .confirmationDialog("选择取消原因", isPresented: $showCancelConfirm, titleVisibility: .visible) {
             ForEach([(1, "不想买了"), (2, "选错餐品"), (3, "选错餐厅"),
                      (4, "等太久了"), (5, "价格不合适"), (-1, "其他原因")], id: \.0) { code, label in
