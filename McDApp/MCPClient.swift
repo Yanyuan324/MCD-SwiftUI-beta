@@ -139,6 +139,18 @@ final class MCPClient {
     }
 
     func callTool(token: String, name: String, arguments: [String: JSONValue]) async throws -> JSONValue {
+        let started = Date()
+        do {
+            let value = try await callToolInner(token: token, name: name, arguments: arguments)
+            AppLog.log("mcp", "\(name) 成功 \(Int(Date().timeIntervalSince(started) * 1000))ms")
+            return value
+        } catch {
+            AppLog.log("mcp", "\(name) 失败 \(Int(Date().timeIntervalSince(started) * 1000))ms：\(error.localizedDescription)")
+            throw error
+        }
+    }
+
+    private func callToolInner(token: String, name: String, arguments: [String: JSONValue]) async throws -> JSONValue {
         let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { throw MCPError.noToken }
         try await ensureInitialized(token: t)
