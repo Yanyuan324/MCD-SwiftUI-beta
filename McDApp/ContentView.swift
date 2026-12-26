@@ -347,7 +347,8 @@ final class AppStore: ObservableObject {
             let data = r.dict["data"] ?? r
             for cat in data.dict["categories"]?.list ?? [] {
                 let catName = cat.str(["name", "categoryName", "title"])
-                let img = findImageURL(cat)
+                // 只认分类自身对应的图片字段，不拿餐品图凑；没有就纯文字
+                let img = normalizeImageURL(cat.str(["image", "imageUrl", "picUrl", "icon", "iconUrl", "categoryImage"]))
                 if !catName.isEmpty && !img.isEmpty { catImgs[catName] = img }
             }
             self.categoryImages = catImgs
