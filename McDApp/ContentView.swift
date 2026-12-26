@@ -2118,10 +2118,10 @@ struct MenuView: View {
                         .truncationMode(.tail)
                     Button { if let onSwitch { onSwitch() } else { dismiss() } } label: {
                         Image(systemName: "arrow.left.arrow.right")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 11, weight: .semibold))
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.mini)
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
                     .accessibilityLabel("切换餐厅")
