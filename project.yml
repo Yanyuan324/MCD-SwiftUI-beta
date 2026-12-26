@@ -14,6 +14,7 @@ targets:
       properties:
         LSApplicationQueriesSchemes:
           - mcdapp
+          - weixin
           - mqq
           - mqqapi
           - loadcontroller
@@ -30,7 +31,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: "用来找你附近的麦当劳餐厅"
-        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "保存支付二维码到相册，用微信扫码付款"
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "保存支付或登录二维码到相册，用微信扫码"
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
         GENERATE_INFOPLIST_FILE: YES
