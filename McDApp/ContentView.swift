@@ -203,6 +203,22 @@ struct PendingDeliverySync: Identifiable {
     let newTotal: Double
 }
 
+// 二选一券的虚拟套餐不在菜单里，点券后先选口味，再用虚拟商品编码 + roundList + 券码真实算价
+struct VirtualCouponChoiceOption: Identifiable {
+    let id: String
+    let roundIndex: Int
+    let choiceIndex: Int
+    let name: String
+}
+
+struct PendingVirtualCouponChoice: Identifiable {
+    let id = UUID()
+    let coupon: MyCoupon
+    let meal: Meal
+    let rounds: [JSONValue]
+    let options: [VirtualCouponChoiceOption]
+}
+
 // 当前门店可用券（query-store-coupons）：同一 couponId 可有多张券码，按券分组计数
 struct StoreCoupon: Identifiable {
     let id: String
@@ -425,6 +441,9 @@ final class AppStore: ObservableObject {
     @Published var creatingOrder = false
     @Published var payReturnRefreshToken = 0
     @Published var autoClaimText: String?
+    @Published var pendingVirtualCouponChoice: PendingVirtualCouponChoice?
+    // 虚拟二选一券算价被服务端拒绝时，按餐厅/方式/预约记住不可用原因，浮窗和我的优惠券都不再显示可用
+    @Published var virtualCouponUnavailableReasons: [String: String] = [:]
     @Published var pendingDeliverySync: PendingDeliverySync?
     @Published var priceChangeBadge: String?
     @Published var priceChangeUp = true
@@ -802,7 +821,11 @@ final class AppStore: ObservableObject {
     }
 
     var cartCount: Int { cartItems.reduce(0) { $0 + $1.quantity } }
-    var cartHasMissingPrice: Bool { cartItems.contains { $0.meal.price == nil } }
+    var cartHasMissingPrice: Bool {
+        cartItems.contains {
+            $0.meal.price == nil && !($0.meal.category == "优惠券" && !$0.boundCoupons.isEmpty)
+        }
+    }
     var cartLocalTotal: Double {
         let total = cartItems.reduce(Decimal(0)) { sum, item in
             sum + ((Decimal(string: String(item.meal.price ?? 0)) ?? 0) + (Decimal(string: String(item.extraPrice)) ?? 0)) * Decimal(item.quantity)
@@ -838,7 +861,12 @@ final class AppStore: ObservableObject {
         if quantity <= 0 {
             cartItems.remove(at: i)
         } else {
-            cartItems[i].quantity = min(20, quantity)
+            var cappedQuantity = min(20, quantity)
+            // 虚拟券商品不能脱离券单独买，数量最多只能等于绑券覆盖件数
+            if cartItems[i].meal.category == "优惠券", cartItems[i].couponCoveredQuantity > 0 {
+                cappedQuantity = min(cappedQuantity, cartItems[i].couponCoveredQuantity)
+            }
+            cartItems[i].quantity = cappedQuantity
             cartItems[i].coupons = Self.prunedCoupons(cartItems[i].boundCoupons,
                                                      quantity: cartItems[i].quantity)
         }
@@ -1103,6 +1131,8 @@ final class AppStore: ObservableObject {
                 // 订单券查不到时保留已查到的门店券
             }
             guard storeCouponsKey == key, loadedAny else { return }
+            merged = await validateVirtualChoiceCoupons(merged, key: key)
+            guard storeCouponsKey == key else { return }
             storeCoupons = merged
             storeCouponsLoadedKey = key
             prefetchExactMealImages(storeCoupons.flatMap { coupon in
@@ -1251,7 +1281,7 @@ final class AppStore: ObservableObject {
         let myCoupon = coupon.asMyCoupon(code: code)
         if meals.isEmpty {
             await useCoupon(myCoupon)
-        } else if mealForCoupon(myCoupon) == nil {
+        } else if mealForCoupon(myCoupon) == nil && !isChoiceCoupon(myCoupon) {
             autoClaimText = "这张券对应的餐品当前菜单没有，先不加啦"
         } else {
             await addCouponProduct(myCoupon)
@@ -1988,6 +2018,305 @@ final class AppStore: ObservableObject {
         return core.filter { !$0.isWhitespace && !$0.isNumber && !"()（）【】-·/¥￥.,，。:：;；!！?？xX×".contains($0) }
     }
 
+
+    var virtualCouponContextKey: String {
+        storeCouponsKey ?? "\(selectedStore?.storeCode ?? "")|\(isDelivery ? 2 : 1)|\(reservationDate.map(Self.reservationArgumentText) ?? "")"
+    }
+
+    func virtualCouponUnavailableReason(couponId: String) -> String? {
+        guard !couponId.isEmpty else { return nil }
+        return virtualCouponUnavailableReasons["\(virtualCouponContextKey)|\(couponId)"]
+    }
+
+    func markVirtualCouponUnavailable(couponId: String, reason: String) {
+        guard !couponId.isEmpty else { return }
+        virtualCouponUnavailableReasons["\(virtualCouponContextKey)|\(couponId)"] = reason
+        storeCoupons.removeAll { $0.id == couponId }
+    }
+
+    func clearVirtualCouponUnavailable(couponId: String) {
+        guard !couponId.isEmpty else { return }
+        virtualCouponUnavailableReasons.removeValue(forKey: "\(virtualCouponContextKey)|\(couponId)")
+    }
+
+    func hasChoiceText(_ coupon: MyCoupon) -> Bool {
+        let text = ([coupon.name] + coupon.productNames).joined(separator: " ")
+        return text.range(of: #"([0-9]+|[二三四五])选([0-9]+|[一二三四五])"#,
+                          options: .regularExpression) != nil
+    }
+
+    func isChoiceCoupon(_ coupon: MyCoupon) -> Bool {
+        !coupon.isOrderCoupon && !coupon.productCodes.isEmpty && hasChoiceText(coupon)
+    }
+
+    // query-my-coupons 不带适用商品编码，虚拟二选一券要从门店券按 couponId 补商品信息
+    func enrichCouponProductInfo(_ coupon: MyCoupon) async -> MyCoupon {
+        var enriched = coupon
+        func fillFromStoreCoupons() {
+            guard enriched.productCodes.isEmpty,
+                  let group = storeCoupons.first(where: {
+                      $0.id == coupon.couponId || $0.title == coupon.name
+                  }) else { return }
+            enriched.productCodes = group.productCodes
+            enriched.productNames = group.productNames
+        }
+        fillFromStoreCoupons()
+        guard enriched.productCodes.isEmpty, !coupon.isOrderCoupon,
+              hasChoiceText(coupon), selectedStore != nil else { return enriched }
+        loadStoreCoupons(force: true)
+        busy = true
+        defer { busy = false }
+        for _ in 0..<50 {
+            fillFromStoreCoupons()
+            if !enriched.productCodes.isEmpty { break }
+            if virtualCouponUnavailableReason(couponId: coupon.couponId) != nil { break }
+            if let key = storeCouponsKey, storeCouponsLoadedKey == key { break }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        fillFromStoreCoupons()
+        return enriched
+    }
+
+    func isVirtualChoiceCoupon(_ coupon: MyCoupon) -> Bool {
+        isChoiceCoupon(coupon) && coupon.productCodes.contains { code in
+            !meals.contains { $0.code == code }
+        }
+    }
+
+    func couponFixedPrice(_ coupon: MyCoupon) -> Double? {
+        if coupon.name.contains("免费") { return 0 }
+        guard let range = coupon.name.range(
+            of: #"^\s*(?:¥|￥)?([0-9]+(?:\.[0-9]+)?)\s*元"#,
+            options: .regularExpression) else { return nil }
+        let text = String(coupon.name[range]).filter { $0.isNumber || $0 == "." }
+        return Double(text)
+    }
+
+    func choiceCouponMeal(_ coupon: MyCoupon) -> Meal? {
+        for code in coupon.productCodes {
+            if let meal = meals.first(where: { $0.code == code }) { return meal }
+        }
+        guard let code = coupon.productCodes.first else { return nil }
+        let name = coupon.productNames.first ?? coupon.name
+        let image = coupon.image.isEmpty
+            ? couponPreviewImage(productCodes: coupon.productCodes,
+                                 productNames: coupon.productNames,
+                                 name: coupon.name, desc: coupon.desc)
+            : coupon.image
+        return Meal(id: "优惠券|\(code)", code: code, name: name,
+                    price: couponFixedPrice(coupon), image: image, category: "优惠券")
+    }
+
+    func couponRoundList(rounds: [JSONValue], overrideRound: Int? = nil,
+                         overrideChoice: Int? = nil) -> (JSONValue?, String, Double) {
+        let picks = MealDetailView.defaultPicks(rounds)
+        var arr: [JSONValue] = []
+        var specParts: [String] = []
+        var extra = 0.0
+        for (ri, round) in rounds.enumerated() {
+            let choices = MealDetailView.choices(round)
+            let idx = ri == overrideRound ? overrideChoice : picks[ri]
+            guard let idx, choices.indices.contains(idx) else { continue }
+            let choice = choices[idx]
+            let roundId = round.str(["round", "roundId", "id"])
+            var comboItem: [String: JSONValue] = [
+                "code": .string(choice.str(["code", "productCode"])),
+                "quantity": .number(1)
+            ]
+            if let mod = ModificationSupport.modification(in: choice),
+               let payload = ModificationSupport.payload(
+                mod, selection: ModificationSupport.defaultSelection(mod)) {
+                comboItem["modification"] = payload
+            }
+            let diffRaw = choice.field(["diffPrice"])?.number
+                ?? Double(choice.str(["diffPrice"]).filter {
+                    $0.isNumber || $0 == "." || $0 == "-"
+                }) ?? 0
+            extra += diffRaw
+            arr.append(.object([
+                "round": .string(roundId.isEmpty ? "\(ri + 1)" : roundId),
+                "comboItemList": .array([.object(comboItem)])
+            ]))
+            let part = choice.str(["name", "productName"])
+            if !part.isEmpty { specParts.append(part) }
+        }
+        return (arr.isEmpty ? nil : .array(arr), specParts.joined(separator: "、"), extra)
+    }
+
+    private enum VirtualCouponAvailability {
+        case available
+        case unavailable(String)
+        case unknown
+    }
+
+    private func virtualCouponQuoteAvailability(coupon: MyCoupon,
+                                                couponCode: String) async -> VirtualCouponAvailability {
+        guard let meal = choiceCouponMeal(coupon),
+              !coupon.couponId.isEmpty, !couponCode.isEmpty else { return .unknown }
+        let rounds: [JSONValue]
+        do {
+            rounds = try await fetchMealRounds(meal)
+        } catch {
+            return .unknown
+        }
+        guard let roundIndex = rounds.firstIndex(where: {
+            MealDetailView.choices($0).count > 1
+        }) else {
+            return .unavailable("当前餐厅不可用（没拿到可选口味）")
+        }
+        var sawUnknown = false
+        var lastReason = "当前餐厅不可用（服务端算价拒绝）"
+        for choiceIndex in MealDetailView.choices(rounds[roundIndex]).indices {
+            let roundList = couponRoundList(rounds: rounds, overrideRound: roundIndex,
+                                            overrideChoice: choiceIndex).0
+            var item: [String: JSONValue] = [
+                "productCode": .string(meal.code),
+                "quantity": .number(1),
+                "couponId": .string(coupon.couponId),
+                "couponCode": .string(couponCode)
+            ]
+            if let roundList { item["roundList"] = roundList }
+            var args = toolArgs()
+            args["items"] = .array([.object(item)])
+            do {
+                let r = try await client.callTool(token: token, name: "calculate-price",
+                                                  arguments: args)
+                let code = r.dict["code"]?.number
+                let success: Bool
+                if case .bool(let b) = r.dict["success"] ?? .null { success = b }
+                else { success = code == nil || code == 200 }
+                if success && (code == nil || code == 200) { return .available }
+                let message = r.str(["message", "msg"])
+                let detail = "\(code.map { String(Int($0)) } ?? "") \(message)"
+                if Self.isDefinitiveCouponQuoteFailure(detail) {
+                    lastReason = message.isEmpty
+                        ? "当前餐厅不可用（服务端算价拒绝）"
+                        : "当前餐厅不可用（\(message)）"
+                } else {
+                    sawUnknown = true
+                }
+            } catch {
+                if Self.isDefinitiveCouponQuoteFailure(error.localizedDescription) {
+                    lastReason = "当前餐厅不可用（服务端算价拒绝）"
+                } else {
+                    sawUnknown = true
+                }
+            }
+        }
+        return sawUnknown ? .unknown : .unavailable(lastReason)
+    }
+
+    static func isDefinitiveCouponQuoteFailure(_ text: String) -> Bool {
+        text.contains("60006") || text.contains("600012")
+            || text.contains("不可售") || text.contains("售罄")
+            || text.contains("促销规则不支持") || text.contains("当前餐厅不可用")
+    }
+
+    // 门店券接口会把虚拟二选一券报成可用，但算价可能拒绝；加载浮窗前逐个口味真实算价，
+    // 全都拒绝就从可用计数里剔除并记住原因，网络等不确定失败则保留，避免误杀。
+    func validateVirtualChoiceCoupons(_ coupons: [StoreCoupon], key: String) async -> [StoreCoupon] {
+        guard !meals.isEmpty else { return coupons }
+        var out: [StoreCoupon] = []
+        for coupon in coupons {
+            let myCoupon = coupon.asMyCoupon
+            guard isVirtualChoiceCoupon(myCoupon) else {
+                out.append(coupon)
+                continue
+            }
+            let code = coupon.couponCodes.first { !cartBoundCouponCodes.contains($0) }
+                ?? coupon.couponCodes.first ?? ""
+            let availability = await virtualCouponQuoteAvailability(coupon: myCoupon,
+                                                                    couponCode: code)
+            guard storeCouponsKey == key else { return coupons }
+            switch availability {
+            case .available:
+                clearVirtualCouponUnavailable(couponId: coupon.id)
+                out.append(coupon)
+            case .unavailable(let reason):
+                markVirtualCouponUnavailable(couponId: coupon.id, reason: reason)
+            case .unknown:
+                if virtualCouponUnavailableReason(couponId: coupon.id) == nil {
+                    out.append(coupon)
+                }
+            }
+        }
+        return out
+    }
+
+    func prepareVirtualCouponChoice(_ coupon: MyCoupon) async -> Bool {
+        guard isChoiceCoupon(coupon), let meal = choiceCouponMeal(coupon) else { return false }
+        if pendingVirtualCouponChoice != nil { return true }
+        busy = true
+        defer { busy = false }
+        let rounds: [JSONValue]
+        do {
+            rounds = try await fetchMealRounds(meal)
+        } catch {
+            errorText = "可选口味加载失败：\(error.localizedDescription)"
+            return true
+        }
+        guard let roundIndex = rounds.firstIndex(where: {
+            MealDetailView.choices($0).count > 1
+        }) else { return false }
+        let options = MealDetailView.choices(rounds[roundIndex]).enumerated().map { index, choice in
+            VirtualCouponChoiceOption(
+                id: "\(roundIndex)-\(index)-\(choice.str(["code", "productCode"]))",
+                roundIndex: roundIndex, choiceIndex: index,
+                name: choice.str(["name", "productName"]))
+        }.filter { !$0.name.isEmpty }
+        guard options.count > 1 else { return false }
+        selectedTab = 0
+        pendingVirtualCouponChoice = PendingVirtualCouponChoice(
+            coupon: coupon, meal: meal, rounds: rounds, options: options)
+        return true
+    }
+
+    func cancelVirtualCouponChoice() {
+        pendingVirtualCouponChoice = nil
+    }
+
+    func confirmVirtualCouponChoice(_ option: VirtualCouponChoiceOption) {
+        guard let pending = pendingVirtualCouponChoice else { return }
+        pendingVirtualCouponChoice = nil
+        Task { await addVirtualCouponChoice(pending, option: option) }
+    }
+
+    func addVirtualCouponChoice(_ pending: PendingVirtualCouponChoice,
+                                option: VirtualCouponChoiceOption) async {
+        guard !applyingCoupon else { return }
+        applyingCoupon = true
+        defer { applyingCoupon = false }
+        let coupon = pending.coupon
+        if !coupon.couponCode.isEmpty && cartBoundCouponCodes.contains(coupon.couponCode) {
+            autoClaimText = "「\(coupon.name)」已经用在购物车里啦"
+            return
+        }
+        let built = couponRoundList(rounds: pending.rounds,
+                                    overrideRound: option.roundIndex,
+                                    overrideChoice: option.choiceIndex)
+        let binding: CouponBinding? = (!coupon.couponId.isEmpty && !coupon.couponCode.isEmpty)
+            ? CouponBinding(couponId: coupon.couponId, couponCode: coupon.couponCode,
+                            name: coupon.name, coveredQuantity: 1)
+            : nil
+        busy = true
+        addSpecItem(meal: pending.meal, quantity: 1, roundList: built.0,
+                    specText: built.1.isEmpty ? option.name : built.1,
+                    extraPrice: built.2, coupon: binding)
+        let removed = await refreshCartQuote()
+        busy = false
+        if let binding, removed.contains(binding.couponCode) {
+            autoClaimText = "「\(coupon.name)」当前餐厅不可用，已从可用券去掉"
+        } else if binding == nil {
+            autoClaimText = "已加购物车：\(option.name)（这张券没拿到券码，价格没变）"
+        } else if let quote = freshCartQuote {
+            autoClaimText = quote.discount > 0
+                ? "已用券加购物车：\(option.name)，已优惠 \(formatPrice(quote.discount))，应付 \(formatPrice(quote.payable))"
+                : "已用券加购物车：\(option.name)，应付 \(formatPrice(quote.payable))"
+        } else {
+            autoClaimText = "已用券加购物车：\(option.name)，结算时按券价算"
+        }
+    }
+
     func mealForCoupon(_ coupon: MyCoupon) -> Meal? {
         for code in coupon.productCodes {
             if let meal = meals.first(where: { $0.code == code }) { return meal }
@@ -2049,6 +2378,7 @@ final class AppStore: ObservableObject {
 
     func addCouponProduct(_ coupon: MyCoupon) async {
         guard !applyingCoupon else { return }
+        let coupon = await enrichCouponProductInfo(coupon)
         // 订单券不能绑到商品上（实测会把商品吞掉），它靠服务端在算价时自动立减，
         // 这里只刷新真实算价让价格变化看得见
         if coupon.isOrderCoupon {
@@ -2074,6 +2404,14 @@ final class AppStore: ObservableObject {
         }
         if (isDelivery && !coupon.canUseDelivery) || (!isDelivery && !coupon.canUseInStore) {
             autoClaimText = "「\(coupon.name)」是\(coupon.channelText)的，切到对应方式再用"
+            return
+        }
+        if let reason = virtualCouponUnavailableReason(couponId: coupon.couponId) {
+            autoClaimText = "「\(coupon.name)」\(reason)"
+            return
+        }
+        // 二选一券先选口味；虚拟商品不在菜单里也不能按普通餐品匹配
+        if isChoiceCoupon(coupon), await prepareVirtualCouponChoice(coupon) {
             return
         }
         guard let meal = mealForCoupon(coupon) else {
@@ -2481,14 +2819,33 @@ final class AppStore: ObservableObject {
         }
         guard !invalid.isEmpty else { return [] }
         let removedNames = bindings.filter { invalid.contains($0.couponCode) }.map { $0.name }
-        cartItems = cartItems.map { item in
+        var removedVirtualItem = false
+        cartItems = cartItems.compactMap { item in
             var copy = item
+            let invalidBindings = item.boundCoupons.filter { invalid.contains($0.couponCode) }
             copy.coupons = item.boundCoupons.filter { !invalid.contains($0.couponCode) }
+            if item.meal.category == "优惠券", !invalidBindings.isEmpty {
+                removedVirtualItem = true
+                for binding in invalidBindings {
+                    markVirtualCouponUnavailable(
+                        couponId: binding.couponId,
+                        reason: "当前餐厅不可用（服务端算价拒绝）")
+                }
+                // 虚拟商品不能脱离券按原价留下，只保留仍有有效券覆盖的件数
+                copy.quantity = min(copy.quantity, copy.couponCoveredQuantity)
+                if copy.quantity <= 0 { return nil }
+                copy.coupons = Self.prunedCoupons(copy.boundCoupons, quantity: copy.quantity)
+            }
             return copy
         }
         cartQuoteTask?.cancel()
         cartQuoteTask = nil
-        if let finalQuote {
+        if cartItems.isEmpty {
+            cartQuote = nil
+        } else if removedVirtualItem {
+            cartQuote = nil
+            scheduleCartQuoteRefresh()
+        } else if let finalQuote {
             // 解绑后购物车指纹变了，把算价结果挂到新指纹上直接显示
             cartQuote = CartQuote(key: cartQuoteKey,
                                   productPayable: finalQuote.productPayable,
@@ -2501,7 +2858,9 @@ final class AppStore: ObservableObject {
         } else {
             scheduleCartQuoteRefresh()
         }
-        autoClaimText = "「\(removedNames.joined(separator: "、"))」在当前餐厅/方式用不了，已解除绑定，餐品保留原价"
+        autoClaimText = removedVirtualItem
+            ? "「\(removedNames.joined(separator: "、"))」当前餐厅不可用，已从可用券去掉"
+            : "「\(removedNames.joined(separator: "、"))」在当前餐厅/方式用不了，已解除绑定，餐品保留原价"
         return invalid
     }
 
@@ -3131,6 +3490,23 @@ struct ContentView: View {
         } message: {
             Text((store.pendingDeliverySync?.issues ?? []).joined(separator: "\n"))
         }
+        .confirmationDialog(
+            store.pendingVirtualCouponChoice?.coupon.name ?? "选一个",
+            isPresented: Binding(
+                get: { store.pendingVirtualCouponChoice != nil },
+                set: { if !$0 { store.cancelVirtualCouponChoice() } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let pending = store.pendingVirtualCouponChoice {
+                ForEach(pending.options) { option in
+                    Button(option.name) { store.confirmVirtualCouponChoice(option) }
+                }
+            }
+            Button("取消", role: .cancel) { store.cancelVirtualCouponChoice() }
+        } message: {
+            Text("选好口味后会用券真实算价；当前餐厅用不了会提示，并从可用券里去掉。")
+        }
         .overlay(alignment: .bottomLeading) {
             if let text = store.mealPeriodFinalWarning {
                 MealPeriodWarningToastView(text: text, isFinal: true) {
@@ -3687,7 +4063,10 @@ struct StoreCouponFloatingView: View {
 
     var totalCount: Int { store.storeCoupons.reduce(0) { $0 + $1.count } }
     var featured: StoreCoupon? {
-        store.storeCoupons.first(where: { !$0.isOrderCoupon && store.mealForCoupon($0.asMyCoupon) != nil })
+        store.storeCoupons.first(where: {
+            !$0.isOrderCoupon
+                && (store.mealForCoupon($0.asMyCoupon) != nil || store.isChoiceCoupon($0.asMyCoupon))
+        })
             ?? store.storeCoupons.first(where: { !$0.isOrderCoupon })
             ?? store.storeCoupons.first
     }
