@@ -1472,6 +1472,12 @@ struct MineView: View {
                 Button("刷新") { store.loadMine() }
             }
         }
+        .onAppear {
+            // 点底栏「我的」进入页面时自动刷新一次账号/积分
+            if !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.busy {
+                store.loadMine()
+            }
+        }
     }
 }
 
