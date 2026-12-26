@@ -242,6 +242,23 @@ final class AppStore: ObservableObject {
             cartItems.append(CartItem(id: id, meal: meal, quantity: quantity, roundList: roundList, modification: modification, specText: specText, extraPrice: extraPrice))
         }
     }
+    // 购物车里改规格：替换原项（位置不变）；改成和已有项同规格时合并数量
+    func replaceSpecItem(oldID: String, meal: Meal, quantity: Int, roundList: JSONValue?,
+                         modification: JSONValue? = nil, specText: String, extraPrice: Double) {
+        let id = specText.isEmpty && roundList == nil && modification == nil ? meal.code : meal.code + "|" + specText
+        guard let oldIdx = cartItems.firstIndex(where: { $0.id == oldID }) else {
+            addSpecItem(meal: meal, quantity: quantity, roundList: roundList,
+                        modification: modification, specText: specText, extraPrice: extraPrice)
+            return
+        }
+        if id != oldID, let dupIdx = cartItems.firstIndex(where: { $0.id == id }) {
+            cartItems[dupIdx].quantity = min(20, cartItems[dupIdx].quantity + quantity)
+            cartItems.remove(at: oldIdx)
+            return
+        }
+        cartItems[oldIdx] = CartItem(id: id, meal: meal, quantity: quantity, roundList: roundList,
+                                     modification: modification, specText: specText, extraPrice: extraPrice)
+    }
 
     private func run(_ work: @escaping () async throws -> Void) {
         busy = true
@@ -1916,6 +1933,7 @@ struct MenuView: View {
     @State private var detailRounds: [JSONValue]?
     @State private var showAddress = false
     @State private var showSelected = false
+    @State private var editingItem: CartItem?
 
     func tapPlus(_ meal: Meal) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -2171,22 +2189,47 @@ struct MenuView: View {
                                                 Text(item.specText).font(.caption)
                                                     .foregroundStyle(.secondary).lineLimit(2)
                                             }
-                                            Text(formatPrice((item.meal.price ?? 0) + item.extraPrice))
-                                                .font(.subheadline).foregroundStyle(.orange)
+                                            HStack(spacing: 8) {
+                                                Text(formatPrice((item.meal.price ?? 0) + item.extraPrice))
+                                                    .font(.subheadline).foregroundStyle(.orange)
+                                                Button { editingItem = item } label: {
+                                                    Text("改规格")
+                                                        .font(.caption).foregroundStyle(.black)
+                                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                                        .background(Color.yellow)
+                                                        .clipShape(Capsule())
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
                                         }
                                         Spacer()
-                                        Stepper(value: Binding(
-                                            get: { item.quantity },
-                                            set: { qty in
+                                        HStack(spacing: 10) {
+                                            Button {
+                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                let qty = item.quantity - 1
                                                 if qty <= 0 {
                                                     store.cartItems.removeAll { $0.id == item.id }
                                                     if store.cartItems.isEmpty { showSelected = false }
                                                 } else if let i = store.cartItems.firstIndex(where: { $0.id == item.id }) {
                                                     store.cartItems[i].quantity = qty
                                                 }
+                                            } label: {
+                                                Image(systemName: "minus.circle").font(.title3)
+                                                    .frame(width: 22, height: 22)
                                             }
-                                        ), in: 0...20) {
+                                            .buttonStyle(PressScaleButtonStyle())
                                             Text("\(item.quantity)")
+                                                .frame(minWidth: 18, minHeight: 22)
+                                            Button {
+                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                if let i = store.cartItems.firstIndex(where: { $0.id == item.id }) {
+                                                    store.cartItems[i].quantity = min(20, item.quantity + 1)
+                                                }
+                                            } label: {
+                                                Image(systemName: "plus.circle.fill").font(.title3).foregroundStyle(.orange)
+                                                    .frame(width: 22, height: 22)
+                                            }
+                                            .buttonStyle(PressScaleButtonStyle())
                                         }
                                         .fixedSize()
                                     }
@@ -2241,6 +2284,11 @@ struct MenuView: View {
         }
         .sheet(isPresented: $showCart) { CartView() }
         .sheet(item: $detailMeal) { meal in MealDetailView(meal: meal, initialRounds: detailRounds) }
+        .sheet(item: $editingItem) { item in
+            MealDetailView(meal: store.meals.first(where: { $0.code == item.meal.code }) ?? item.meal,
+                           initialRounds: store.mealRoundsCache[item.meal.code],
+                           editingItem: item)
+        }
         .sheet(isPresented: $showAddress) { DeliveryAddressView() }
     }
 }
@@ -2355,6 +2403,33 @@ enum ModificationSupport {
             }
         }
         return out
+    }
+    // 从已存的特制 payload 还原选择（购物车改规格预填用）
+    static func selection(from payload: JSONValue?, mod: JSONValue) -> Set<String> {
+        var selection = defaultSelection(mod)
+        let entries = payload?.dict["values"]?.list ?? []
+        guard !entries.isEmpty else { return selection }
+        for entry in entries {
+            let code = entry.str(["code", "valueCode", "id"])
+            let key = entry.str(["key", "selectedKey", "valueKey", "unselectedKey"])
+            for group in groups(mod) {
+                for v in values(group) {
+                    guard !code.isEmpty,
+                          [v.str(["code"]), v.str(["valueCode"]), v.str(["id"])].contains(code)
+                    else { continue }
+                    let id = valueID(v)
+                    if key.isEmpty || [v.str(["selectedKey"]), v.str(["key"]), v.str(["valueKey"])].contains(key) {
+                        if maxValues(group) == 1 {
+                            selection.subtract(values(group).map { valueID($0) })
+                        }
+                        selection.insert(id)
+                    } else if v.str(["unselectedKey"]) == key {
+                        selection.remove(id)
+                    }
+                }
+            }
+        }
+        return selection
     }
     static func payload(_ mod: JSONValue, selection: Set<String>) -> JSONValue? {
         if selection == defaultSelection(mod) { return nil }
@@ -2542,6 +2617,7 @@ struct MealDetailView: View {
     @Environment(\.dismiss) var dismiss
     let meal: Meal
     var initialRounds: [JSONValue]? = nil
+    var editingItem: CartItem? = nil
     @State private var rounds: [JSONValue]
     @State private var picks: [Int: Int]
     @State private var quantity = 1
@@ -2555,13 +2631,55 @@ struct MealDetailView: View {
     @State private var heroOverrideURL = ""
     @State private var heroRequestID = 0
     @State private var heroImageCache: [String: UIImage] = [:]
+    @State private var didApplyEditing = false
 
-    init(meal: Meal, initialRounds: [JSONValue]? = nil) {
+    init(meal: Meal, initialRounds: [JSONValue]? = nil, editingItem: CartItem? = nil) {
         self.meal = meal
         self.initialRounds = initialRounds
+        self.editingItem = editingItem
         _rounds = State(initialValue: initialRounds ?? [])
         _picks = State(initialValue: Self.defaultPicks(initialRounds ?? []))
+        _quantity = State(initialValue: editingItem?.quantity ?? 1)
         _loading = State(initialValue: initialRounds == nil)
+    }
+    // 改规格时把购物车里原来的规格/特制预填进来
+    func applyEditingItem() {
+        guard let item = editingItem, !didApplyEditing else { return }
+        if !rounds.isEmpty || topModification != nil { didApplyEditing = true }
+        let combos: [(round: String, combo: JSONValue)] = (item.roundList?.list ?? []).flatMap { entry in
+            (entry.dict["comboItemList"]?.list ?? []).map { (entry.str(["round", "roundId", "id"]), $0) }
+        }
+        let specParts = item.specText.split(separator: "、").map(String.init)
+        for (ri, round) in rounds.enumerated() {
+            let cs = choices(round)
+            guard !cs.isEmpty else { continue }
+            let roundId = round.str(["round", "roundId", "id"])
+            let matched = combos.first { !$0.round.isEmpty && $0.round == roundId }
+                ?? (combos.indices.contains(ri) ? combos[ri] : nil)
+            var pickIdx: Int?
+            if let combo = matched?.combo {
+                let code = combo.str(["code", "productCode"])
+                pickIdx = cs.firstIndex { !code.isEmpty && $0.str(["code", "productCode"]) == code }
+            }
+            if pickIdx == nil {
+                for part in specParts {
+                    let base = part.components(separatedBy: "（特制：").first ?? part
+                    if let idx = cs.firstIndex(where: { $0.str(["name", "productName"]) == base }) {
+                        pickIdx = idx; break
+                    }
+                }
+            }
+            guard let idx = pickIdx else { continue }
+            picks[ri] = idx
+            if let mod = ModificationSupport.modification(in: cs[idx]),
+               let payload = matched?.combo.dict["modification"] {
+                modSelections[contextID(ri, idx, cs[idx])] =
+                    ModificationSupport.selection(from: payload, mod: mod)
+            }
+        }
+        if let mod = topModification, let payload = item.modification {
+            modSelections["top"] = ModificationSupport.selection(from: payload, mod: mod)
+        }
     }
 
     static func choices(_ round: JSONValue) -> [JSONValue] {
@@ -2849,8 +2967,14 @@ struct MealDetailView: View {
             let text = modText(context: "top", mod: mod)
             if !text.isEmpty { specParts.append("特制：\(text)") }
         }
-        store.addSpecItem(meal: meal, quantity: quantity, roundList: roundList, modification: topPayload,
-                          specText: specParts.joined(separator: "、"), extraPrice: extraTotal)
+        if let editingItem {
+            store.replaceSpecItem(oldID: editingItem.id, meal: meal, quantity: quantity, roundList: roundList,
+                                  modification: topPayload, specText: specParts.joined(separator: "、"),
+                                  extraPrice: extraTotal)
+        } else {
+            store.addSpecItem(meal: meal, quantity: quantity, roundList: roundList, modification: topPayload,
+                              specText: specParts.joined(separator: "、"), extraPrice: extraTotal)
+        }
         dismiss()
     }
 
@@ -3074,7 +3198,7 @@ struct MealDetailView: View {
             .navigationBarHidden(true)
             .safeAreaInset(edge: .bottom) {
                 Button { addToCart() } label: {
-                    Text("\(formatPrice(totalPrice))  加入购物车")
+                    Text("\(formatPrice(totalPrice))  \(editingItem == nil ? "加入购物车" : "保存修改")")
                         .font(.headline)
                         .foregroundStyle(.black)
                         .frame(maxWidth: .infinity)
@@ -3085,13 +3209,17 @@ struct MealDetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(Color.white)
+                .disabled(loading)
+                .opacity(loading ? 0.6 : 1)
             }
+            .onAppear { applyEditingItem() }
             .task {
                 guard initialRounds == nil else { return }
                 guard store.selectedStore != nil else { loading = false; return }
                 do {
                     rounds = try await store.fetchMealRounds(meal)
                     picks = Self.defaultPicks(rounds)
+                    applyEditingItem()
                 } catch {
                     loadError = "规格加载失败：\(error.localizedDescription)"
                 }
@@ -3114,6 +3242,7 @@ struct MealDetailView: View {
 struct CartView: View {
     @EnvironmentObject var store: AppStore
     @State private var showAddress = false
+    @State private var editingItem: CartItem?
     // 结算页高度随菜品数量自适应：1件矮、2件中、3件高，上限屏幕85%，多了列表内滚动
     private var sheetHeight: CGFloat {
         let cap = UIScreen.main.bounds.height * 0.85
@@ -3128,11 +3257,19 @@ struct CartView: View {
                 ForEach(store.cartItems) { item in
                     HStack(spacing: 12) {
                         ProductImageView(image: item.meal.image, size: 52)
-                        VStack(alignment: .leading) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(item.meal.name)
                             if !item.specText.isEmpty {
                                 Text(item.specText).font(.caption).foregroundStyle(.secondary)
                             }
+                            Button { editingItem = item } label: {
+                                Text("改规格")
+                                    .font(.caption).foregroundStyle(.black)
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(Color.yellow)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                         Spacer()
                         Text("×\(item.quantity)")
@@ -3209,6 +3346,11 @@ struct CartView: View {
             .presentationDetents([.height(sheetHeight), .fraction(0.85)])
             .presentationDragIndicator(.visible)
             .sheet(isPresented: $showAddress) { DeliveryAddressView() }
+            .sheet(item: $editingItem) { item in
+                MealDetailView(meal: store.meals.first(where: { $0.code == item.meal.code }) ?? item.meal,
+                               initialRounds: store.mealRoundsCache[item.meal.code],
+                               editingItem: item)
+            }
             .sheet(item: $store.payRequest) { req in
                 PaySheetView(url: req.url)
             }
