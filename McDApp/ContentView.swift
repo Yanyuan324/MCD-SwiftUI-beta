@@ -2417,6 +2417,12 @@ struct MealDetailView: View {
     @State private var loadError: String?
     @State private var modSelections: [String: Set<String>] = [:]
     @State private var modTarget: ModificationTarget?
+    @State private var heroDisplayImage: UIImage?
+    @State private var heroDisplayURL = ""
+    @State private var heroDisplayTransparent = false
+    @State private var heroOverrideURL = ""
+    @State private var heroRequestID = 0
+    @State private var heroImageCache: [String: UIImage] = [:]
 
     init(meal: Meal, initialRounds: [JSONValue]? = nil) {
         self.meal = meal
@@ -2581,6 +2587,82 @@ struct MealDetailView: View {
         let img = store.mealDetailImageCache[meal.code] ?? ""
         return img.isEmpty ? meal.image : img
     }
+    static func hasTransparentBackground(_ image: UIImage) -> Bool {
+        guard let cg = image.cgImage else { return false }
+        switch cg.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return false
+        default:
+            break
+        }
+        let w = 48
+        let h = 48
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &pixels, width: w, height: h,
+                                  bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return false
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var transparent = 0
+        for i in stride(from: 3, to: pixels.count, by: 4) where pixels[i] < 16 {
+            transparent += 1
+        }
+        let ratio = Double(transparent) / Double(w * h)
+        let corners = [3, (w - 1) * 4 + 3, (h - 1) * w * 4 + 3, (w * h - 1) * 4 + 3]
+        let transparentCorners = corners.filter { pixels[$0] < 128 }.count
+        return ratio > 0.03 || (transparentCorners >= 3 && ratio > 0.005)
+    }
+    @MainActor
+    func loadHeroImage(_ raw: String) async -> UIImage? {
+        let normalized = normalizeImageURL(raw)
+        guard normalized.hasPrefix("http"), let url = URL(string: normalized) else { return nil }
+        if let cached = heroImageCache[normalized] { return cached }
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let image = UIImage(data: data) else { return nil }
+        heroImageCache[normalized] = image
+        return image
+    }
+    @MainActor
+    func showHero(_ raw: String, request: Int) async {
+        let normalized = normalizeImageURL(raw)
+        guard !normalized.isEmpty, let image = await loadHeroImage(normalized),
+              request == heroRequestID else { return }
+        let transparent = Self.hasTransparentBackground(image)
+        withAnimation(.easeInOut(duration: 0.35)) {
+            heroDisplayImage = image
+            heroDisplayURL = normalized
+            heroDisplayTransparent = transparent
+        }
+    }
+    @MainActor
+    func applySelectedChoiceImage(_ raw: String, request: Int) async {
+        let normalized = normalizeImageURL(raw)
+        if !normalized.isEmpty, let image = await loadHeroImage(normalized) {
+            guard request == heroRequestID else { return }
+            if Self.hasTransparentBackground(image) {
+                heroOverrideURL = normalized
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    heroDisplayImage = image
+                    heroDisplayURL = normalized
+                    heroDisplayTransparent = true
+                }
+                return
+            }
+        }
+        guard request == heroRequestID else { return }
+        heroOverrideURL = ""
+        await showHero(heroImage, request: request)
+    }
+    func selectChoice(round ri: Int, choiceIndex ci: Int, choice: JSONValue) {
+        picks[ri] = ci
+        heroRequestID += 1
+        let request = heroRequestID
+        let image = choiceImage(choice)
+        Task { await applySelectedChoiceImage(image, request: request) }
+    }
     var totalPrice: Double { ((meal.price ?? 0) + extraTotal) * Double(quantity) }
     func diffText(_ choice: JSONValue) -> String {
         let d = diff(choice)
@@ -2638,38 +2720,55 @@ struct MealDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ZStack(alignment: .topLeading) {
-                        if let url = URL(string: normalizeImageURL(heroImage)),
-                           normalizeImageURL(heroImage).hasPrefix("http") {
-                            AsyncImage(url: url) { img in
-                                img.resizable().scaledToFill()
-                            } placeholder: {
-                                Color(.systemGray6)
+                        Color.white
+                        if let image = heroDisplayImage {
+                            Group {
+                                if heroDisplayTransparent {
+                                    Color.white
+                                } else {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 300)
+                                        .clipped()
+                                        .scaleEffect(1.25)
+                                        .blur(radius: 36)
+                                        .overlay(Color.white.opacity(0.12))
+                                }
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .padding(.horizontal, heroDisplayTransparent ? 32 : 0)
+                                    .padding(.vertical, heroDisplayTransparent ? 16 : 0)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 300)
                             }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 300)
-                            .clipped()
-                            .scaleEffect(1.25)
-                            .blur(radius: 36)
-                            .overlay(Color.white.opacity(0.12))
-                            AsyncImage(url: url) { img in
-                                img.resizable().scaledToFit()
-                            } placeholder: {
-                                Color.clear
-                            }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 300)
+                            .id(heroDisplayURL)
+                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
                         } else {
-                            Color(.systemGray6).frame(height: 180)
+                            Color(.systemGray6)
+                            if !normalizeImageURL(heroImage).isEmpty {
+                                ProgressView()
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 300)
+                            }
                         }
                         Button { dismiss() } label: {
                             Image(systemName: "chevron.left")
                                 .font(.title3.bold())
-                                .foregroundStyle(.white)
+                                .foregroundStyle(.primary)
                                 .frame(width: 40, height: 40)
+                                .background(Color.white.opacity(0.9))
+                                .clipShape(Circle())
+                                .shadow(color: Color.black.opacity(0.12), radius: 4, y: 1)
                         }
                         .padding(.leading, 8)
                         .padding(.top, 8)
                     }
+                    .frame(height: 300)
+                    .clipped()
+                    .animation(.easeInOut(duration: 0.35), value: heroDisplayURL)
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(alignment: .center, spacing: 12) {
                             Text(meal.name)
@@ -2748,7 +2847,7 @@ struct MealDetailView: View {
                                     ForEach(Array(choices(round).enumerated()), id: \.offset) { ci, choice in
                                         let selected = picks[ri] == ci
                                         VStack(spacing: 6) {
-                                        Button { picks[ri] = ci } label: {
+                                        Button { selectChoice(round: ri, choiceIndex: ci, choice: choice) } label: {
                                             VStack(spacing: 6) {
                                                 ProductImageView(image: choiceImage(choice), size: 72)
                                                 Text(choice.str(["name", "productName"]))
@@ -2858,6 +2957,11 @@ struct MealDetailView: View {
                     loadError = "规格加载失败：\(error.localizedDescription)"
                 }
                 loading = false
+            }
+            .task(id: heroImage) {
+                guard heroOverrideURL.isEmpty else { return }
+                heroRequestID += 1
+                await showHero(heroImage, request: heroRequestID)
             }
             .sheet(item: $modTarget) { target in
                 ModificationSheet(title: target.title, modification: target.modification,
