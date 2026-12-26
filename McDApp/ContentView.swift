@@ -570,6 +570,7 @@ struct SearchStoresView: View {
 
 struct MenuView: View {
     @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
     @State private var selectedCategory: String?
     @State private var showCart = false
     @State private var detailMeal: Meal?
@@ -582,6 +583,32 @@ struct MenuView: View {
     var currentCategory: String { selectedCategory ?? categories.first ?? "" }
 
     var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.selectedStore?.name ?? "未选餐厅")
+                        .font(.headline).lineLimit(1)
+                    if let d = store.selectedStore?.distanceText, !d.isEmpty {
+                        Text(d).font(.caption).foregroundStyle(.orange)
+                    }
+                }
+                Spacer()
+                Button("切换") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            Picker("就餐方式", selection: $store.takeWayCode) {
+                Text("堂食").tag("eat-in")
+                Text("外带").tag("take-in-store")
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.bottom, 8)
+            .onChange(of: store.takeWayCode) { _, _ in
+                store.loadMenu()
+            }
         HStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 0) {
@@ -638,7 +665,9 @@ struct MenuView: View {
             }
             .listStyle(.plain)
         }
-        .navigationTitle(store.selectedStore?.name ?? "菜单")
+        }
+        .navigationTitle("菜单")
+        .navigationBarBackButtonHidden(true)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) {
             HStack {
