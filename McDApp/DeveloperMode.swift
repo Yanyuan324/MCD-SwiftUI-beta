@@ -111,6 +111,17 @@ enum AppLog {
             out = regex.stringByReplacingMatches(
                 in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "$1 ***")
         }
+        if let range = out.range(of: "返回摘要") {
+            out = String(out[..<range.lowerBound]) + "返回摘要 ***"
+        }
+        for pattern in ["\\b1[3-9]\\d{9}\\b", "\\b\\d{12,}\\b",
+                        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+                        "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{5,}"] {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                out = regex.stringByReplacingMatches(
+                    in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "***")
+            }
+        }
         if let regex = try? NSRegularExpression(pattern: "\\b1[3-9]\\d{9}\\b") {
             out = regex.stringByReplacingMatches(
                 in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "1**********")
@@ -126,7 +137,11 @@ enum AppLog {
            let size = try? latest.resourceValues(forKeys: [.fileSizeKey]).fileSize,
            size > 2 * 1024 * 1024,
            let data = try? Data(contentsOf: latest) {
-            try? data.suffix(1024 * 1024).write(to: latest)
+            var tail = data.suffix(1024 * 1024)
+            if let newline = tail.firstIndex(of: 0x0A) {
+                tail = tail[tail.index(after: newline)...]
+            }
+            try? Data(tail).write(to: latest)
         }
     }
 
@@ -166,7 +181,7 @@ enum ZipWriter {
             out.appendLE(UInt16(0x0800)) // UTF-8 文件名
             out.appendLE(UInt16(0)) // store
             out.appendLE(UInt16(0))
-            out.appendLE(UInt16(0))
+            out.appendLE(UInt16(0x21))
             out.appendLE(crc)
             out.appendLE(UInt32(entry.data.count))
             out.appendLE(UInt32(entry.data.count))
@@ -181,7 +196,7 @@ enum ZipWriter {
             central.appendLE(UInt16(0x0800))
             central.appendLE(UInt16(0))
             central.appendLE(UInt16(0))
-            central.appendLE(UInt16(0))
+            central.appendLE(UInt16(0x21))
             central.appendLE(crc)
             central.appendLE(UInt32(entry.data.count))
             central.appendLE(UInt32(entry.data.count))
