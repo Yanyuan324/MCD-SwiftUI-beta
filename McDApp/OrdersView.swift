@@ -571,6 +571,10 @@ struct OrderDetailView: View {
         return status.isEmpty ? "麦乐送订单" : status
     }
     var isCancelled: Bool { status.contains("已取消") || status.contains("取消") }
+    var isDeliveryFinished: Bool {
+        let t = deliveryStatus + status
+        return isCancelled || t.contains("已送达") || t.contains("已完成") || t.contains("已签收") || t.contains("已取餐")
+    }
     var cancelReason: String {
         let r = d.str(["cancelReason", "cancelReasonName", "cancelDesc", "cancelDescription",
                        "closeReason", "reason", "statusDesc", "orderStatusDesc"])
@@ -624,7 +628,7 @@ struct OrderDetailView: View {
                             Label(status, systemImage: "bicycle")
                                 .foregroundStyle(.secondary)
                         } else {
-                            Label("配送状态以餐厅更新为准，下拉或点刷新查看", systemImage: "bicycle")
+                            Label("配送状态自动刷新中", systemImage: "bicycle")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
@@ -782,8 +786,13 @@ struct OrderDetailView: View {
             Button("不取消了", role: .cancel) {}
         }
         .task {
-            guard detail == nil else { return }
             await refreshDetail()
+            guard order.isDelivery else { return }
+            while !Task.isCancelled && !isDeliveryFinished {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if Task.isCancelled || isDeliveryFinished { break }
+                await refreshDetail()
+            }
         }
         .onChange(of: store.payReturnRefreshToken) { _, _ in
             Task { await refreshDetail() }
