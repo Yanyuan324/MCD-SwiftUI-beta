@@ -1200,7 +1200,21 @@ struct SettingsView: View {
     @State private var updateText: String?
     @State private var shareURL: URL?
     @State private var downloadedURL: URL?
+    @State private var cacheText = "无"
     @State private var checking = false
+
+    // 亲眼可见的验证：临时目录里更新包还剩多少
+    func refreshCache() {
+        let tmp = FileManager.default.temporaryDirectory
+        var total: Int64 = 0
+        if let files = try? FileManager.default.contentsOfDirectory(
+            at: tmp, includingPropertiesForKeys: [.fileSizeKey]) {
+            for f in files where f.lastPathComponent.hasPrefix("McDApp-") && f.pathExtension == "ipa" {
+                total += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
+        }
+        cacheText = total == 0 ? "无" : String(format: "%.1f MB", Double(total) / 1024 / 1024)
+    }
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -1231,6 +1245,7 @@ struct SettingsView: View {
                 updateText = "新版 \(latest) 已下载，选个签名软件打开"
                 downloadedURL = dest
                 shareURL = dest
+                refreshCache()
             } catch {
                 updateText = "检查更新失败：\(error.localizedDescription)"
             }
@@ -1252,6 +1267,7 @@ struct SettingsView: View {
                     if let updateText {
                         Text(updateText).font(.caption).foregroundStyle(.secondary)
                     }
+                    LabeledContent("更新包缓存", value: cacheText)
                 }
                 Section("说明") {
                     Text("Token 在 open.mcd.cn/mcp 登录激活获取，代表你的会员身份，不要分享给任何人。")
@@ -1259,7 +1275,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
-            .onAppear { draft = store.token }
+            .onAppear { draft = store.token; refreshCache() }
             .sheet(item: Binding(
                 get: { shareURL.map { ShareItem(url: $0) } },
                 set: { shareURL = $0?.url }
@@ -1269,9 +1285,11 @@ struct SettingsView: View {
                     try? FileManager.default.removeItem(at: u)
                     downloadedURL = nil
                 }
+                refreshCache()
             }) { item in
                 ShareSheet(url: item.url) { _ in
-                    updateText = "分享结束，下载的安装包已自动删除"
+                    updateText = "分享结束，更新包已删除"
+                    refreshCache()
                 }
             }
         }
