@@ -492,10 +492,17 @@ final class AppStore: ObservableObject {
             let expire = (data.dict["orderDetail"] ?? data).str(["expirePayTime"])
             if !expire.isEmpty { self.payExpireText = expire }
             if let url = URL(string: pay), pay.hasPrefix("http") {
-                if !orderId.isEmpty {
+                let cacheOrderId = orderId.isEmpty ? orderIdFromPayURL(url) : orderId
+                let payId = Self.findField(r, keys: ["payId"])
+                if !cacheOrderId.isEmpty {
                     var cache = UserDefaults.standard.dictionary(forKey: "payLinkCache") as? [String: String] ?? [:]
-                    cache[orderId] = pay
+                    cache[cacheOrderId] = pay
                     UserDefaults.standard.set(cache, forKey: "payLinkCache")
+                    if !payId.isEmpty {
+                        var ids = UserDefaults.standard.dictionary(forKey: "payIdCache") as? [String: String] ?? [:]
+                        ids[cacheOrderId] = payId
+                        UserDefaults.standard.set(ids, forKey: "payIdCache")
+                    }
                 }
                 self.lastOrderedFingerprint = self.cartFingerprint
                 self.payURL = url
@@ -517,6 +524,22 @@ final class AppStore: ObservableObject {
     func cachedPayLink(orderId: String) -> String {
         let cache = UserDefaults.standard.dictionary(forKey: "payLinkCache") as? [String: String] ?? [:]
         return cache[orderId] ?? ""
+    }
+
+    /// H5 测试用：优先下单时缓存的原始 payH5Url，没有就拼 scanToPay；带上缓存的 payId（如有）。
+    func h5PayURL(orderId: String, detail: JSONValue?) -> URL? {
+        var link = cachedPayLink(orderId: orderId)
+        if link.isEmpty, let detail { link = Self.extractPayLink(detail) }
+        if link.isEmpty, !orderId.isEmpty {
+            link = "https://m.mcd.cn/mcp/scanToPay?orderId=\(orderId)"
+        }
+        guard link.hasPrefix("http"), var comps = URLComponents(string: link) else { return nil }
+        let ids = UserDefaults.standard.dictionary(forKey: "payIdCache") as? [String: String] ?? [:]
+        if let payId = ids[orderId], !payId.isEmpty,
+           !(comps.queryItems?.contains(where: { $0.name == "payId" }) ?? false) {
+            comps.queryItems = (comps.queryItems ?? []) + [URLQueryItem(name: "payId", value: payId)]
+        }
+        return comps.url
     }
 
     static func findField(_ value: JSONValue, keys: [String], depth: Int = 0) -> String {
