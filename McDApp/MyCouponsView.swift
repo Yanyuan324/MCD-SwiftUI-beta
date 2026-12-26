@@ -79,7 +79,13 @@ struct MyCouponsView: View {
                     desc: item.str(["description", "desc", "subTitle", "subtitle", "ruleText", "useRule", "remark", "couponDesc"]),
                     usableTime: usable,
                     expireTime: end,
-                    image: item.str(["imageUrl", "image", "imgUrl", "picUrl", "icon", "cover", "couponImage"]),
+                    image: {
+                        let direct = item.str(["imageUrl", "image", "imageURL", "imgUrl", "imgURL", "picUrl", "picURL",
+                                               "picture", "pictureUrl", "photo", "photoUrl", "thumbnail", "thumbnailUrl",
+                                               "icon", "iconUrl", "cover", "coverUrl", "couponImage", "couponImageUrl",
+                                               "mainImage", "mainImageUrl"])
+                        return direct.isEmpty ? findImageURL(item) : direct
+                    }(),
                     statusText: item.str(["statusText", "status", "useStatusText"]),
                     typeText: couponType
                 ))
@@ -102,12 +108,16 @@ struct MyCouponsView: View {
         }
     }
 
+    func displayImage(_ c: MyCoupon) -> String {
+        c.image.isEmpty ? store.menuImage(forCoupon: c.name, desc: c.desc) : c.image
+    }
+
     @ViewBuilder
     func couponRow(_ c: MyCoupon, count: Int, isGroup: Bool, isExpanded: Bool) -> some View {
         HStack(spacing: 12) {
-            if !c.image.isEmpty {
-                Button { previewImage = c.image } label: {
-                    ProductImageView(image: c.image, size: 56)
+            if !displayImage(c).isEmpty {
+                Button { previewImage = displayImage(c) } label: {
+                    ProductImageView(image: displayImage(c), size: 56)
                 }
                 .buttonStyle(.plain)
             }
@@ -261,10 +271,12 @@ struct CouponDetailView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if !coupon.image.isEmpty {
+                    let img = coupon.image.isEmpty
+                        ? store.menuImage(forCoupon: coupon.name, desc: coupon.desc) : coupon.image
+                    if !img.isEmpty {
                         HStack {
                             Spacer()
-                            ProductImageView(image: coupon.image, size: 220)
+                            ProductImageView(image: img, size: 220)
                             Spacer()
                         }
                     }
