@@ -537,6 +537,7 @@ struct OrderDetailView: View {
     @State private var detail: JSONValue?
     @State private var loading = false
     @State private var showCancelConfirm = false
+    @AppStorage("hideMascot") private var hideMascot = false
     @Environment(\.dismiss) var dismiss
 
     var d: JSONValue {
@@ -610,7 +611,7 @@ struct OrderDetailView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: 170, minHeight: 150, alignment: .topLeading)
+                    .frame(maxWidth: hideMascot ? .infinity : 170, minHeight: hideMascot ? 0 : 150, alignment: .topLeading)
                     .padding(.horizontal)
                 } else if order.isDelivery {
                     VStack(alignment: .leading, spacing: 6) {
@@ -654,7 +655,7 @@ struct OrderDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(maxWidth: 210, minHeight: 150, alignment: .topLeading)
+                    .frame(maxWidth: hideMascot ? .infinity : 210, minHeight: hideMascot ? 0 : 150, alignment: .topLeading)
                     .padding(.horizontal)
                 }
 
@@ -730,14 +731,14 @@ struct OrderDetailView: View {
             }
             .padding(.vertical, 12)
             .background(alignment: .topTrailing) {
-                if isCancelled {
+                if isCancelled && !hideMascot {
                     Image("CancelledMascot")
                         .resizable()
                         .scaledToFit()
                         .frame(width: 310)
                         .offset(x: 50, y: -28)
                         .allowsHitTesting(false)
-                } else if !order.isDelivery {
+                } else if !order.isDelivery && !hideMascot {
                     Image("TrayMascot")
                         .resizable()
                         .scaledToFit()
