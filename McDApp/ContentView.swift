@@ -140,6 +140,39 @@ struct PendingDeliverySync: Identifiable {
     let newTotal: Double
 }
 
+// 当前门店可用券（query-store-coupons）：同一 couponId 可有多张券码，按券分组计数
+struct StoreCoupon: Identifiable {
+    let id: String
+    let title: String
+    var count: Int
+    var productCodes: [String] = []
+    var productNames: [String] = []
+    var tradeDateTime: String = ""
+
+    var expireText: String {
+        CouponFieldSupport.datesInText(tradeDateTime).last ?? ""
+    }
+    var discountText: String {
+        if let r = title.range(of: #"[0-9]+(?:\.[0-9]+)?折"#, options: .regularExpression) {
+            return String(title[r])
+        }
+        if let r = title.range(of: #"立减\s*[0-9]+(?:\.[0-9]+)?\s*元"#, options: .regularExpression) {
+            return String(title[r]).replacingOccurrences(of: " ", with: "")
+        }
+        if let r = title.range(of: #"[0-9]+(?:\.[0-9]+)?\s*元"#, options: .regularExpression) {
+            return "¥" + String(title[r]).filter { $0.isNumber || $0 == "." }
+        }
+        if title.contains("买一送一") || title.contains("买一赠一") { return "买一送一" }
+        if title.contains("免费") { return "免费" }
+        return ""
+    }
+    var asMyCoupon: MyCoupon {
+        MyCoupon(id: id, name: title, desc: productNames.joined(separator: "、"),
+                 usableTime: tradeDateTime, expireTime: expireText, image: "",
+                 statusText: "", productCodes: productCodes, productNames: productNames)
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var token: String {
@@ -183,6 +216,9 @@ final class AppStore: ObservableObject {
     @Published var takeWays: [(String, String)] = [("eat-in", "堂食"), ("take-in-store", "打包带走")]
     @Published var payExpireText: String?
     @Published var coupons: [JSONValue] = []
+    @Published var storeCoupons: [StoreCoupon] = []
+    var storeCouponsLoadedKey: String?
+    var storeCouponsLoadingKey: String?
     @Published var account: JSONValue?
     @Published var orders: [JSONValue] = AppStore.cachedOrderHistory()
 
@@ -741,6 +777,84 @@ final class AppStore: ObservableObject {
         return args
     }
 
+    var storeCouponsKey: String? {
+        guard let store = selectedStore else { return nil }
+        return "\(token.hashValue)|\(store.storeCode)|\(isDelivery ? 2 : 1)|\(isDelivery ? store.beCode : "")"
+    }
+
+    // 门店可用券只作左下角浮窗提醒：静默加载，失败不弹窗、不挡点餐
+    func loadStoreCoupons(force: Bool = false) {
+        guard let key = storeCouponsKey,
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            storeCoupons = []
+            storeCouponsLoadedKey = nil
+            return
+        }
+        if storeCouponsLoadingKey == key { return }
+        if !force && storeCouponsLoadedKey == key { return }
+        if storeCouponsLoadedKey != key { storeCoupons = [] }
+        storeCouponsLoadingKey = key
+        let args = toolArgs()
+        Task {
+            defer { if storeCouponsLoadingKey == key { storeCouponsLoadingKey = nil } }
+            do {
+                let r = try await client.callTool(token: token, name: "query-store-coupons", arguments: args)
+                guard storeCouponsKey == key else { return }
+                storeCoupons = Self.parseStoreCoupons(r)
+                storeCouponsLoadedKey = key
+            } catch {
+                // 浮窗提醒而已，查不到就不显示
+            }
+        }
+    }
+
+    static func parseStoreCoupons(_ r: JSONValue) -> [StoreCoupon] {
+        let direct = r.dict["data"]?.list ?? []
+        let arrays = direct.contains(where: { !$0.str(["title", "couponName", "name"]).isEmpty })
+            ? [direct]
+            : findArrays(r).filter { arr in arr.contains(where: { !$0.str(["title", "couponName", "name"]).isEmpty && !$0.str(["couponId", "couponCode"]).isEmpty }) }
+        var out: [StoreCoupon] = []
+        var indexByID: [String: Int] = [:]
+        for arr in arrays {
+            for item in arr {
+                let title = item.str(["title", "couponName", "name"])
+                guard !title.isEmpty else { continue }
+                let couponID = item.str(["couponId", "id"])
+                let id = couponID.isEmpty ? "\(title)|\(item.str(["promotionId"]))" : couponID
+                var codes: [String] = []
+                var names: [String] = []
+                for product in item.dict["products"]?.list ?? [] {
+                    let code = product.str(["productCode", "code"])
+                    let name = product.str(["productName", "name"])
+                    if !code.isEmpty && !codes.contains(code) { codes.append(code) }
+                    if !name.isEmpty && !names.contains(name) { names.append(name) }
+                }
+                if let i = indexByID[id] {
+                    out[i].count += 1
+                    for code in codes where !out[i].productCodes.contains(code) { out[i].productCodes.append(code) }
+                    for name in names where !out[i].productNames.contains(name) { out[i].productNames.append(name) }
+                } else {
+                    indexByID[id] = out.count
+                    out.append(StoreCoupon(id: id, title: title, count: 1,
+                                           productCodes: codes, productNames: names,
+                                           tradeDateTime: item.str(["tradeDateTime"])))
+                }
+            }
+            if !out.isEmpty { break }
+        }
+        return out
+    }
+
+    func useStoreCoupon(_ coupon: StoreCoupon) async {
+        if meals.isEmpty {
+            await useCoupon(coupon.asMyCoupon)
+        } else if mealForCoupon(coupon.asMyCoupon) == nil {
+            autoClaimText = "这张券对应的餐品当前菜单没有，先不加啦"
+        } else {
+            await addCouponProduct(coupon.asMyCoupon)
+        }
+    }
+
     func loadAddresses() async {
         do {
             let r = try await client.callTool(token: token, name: "delivery-query-addresses",
@@ -1221,6 +1335,7 @@ final class AppStore: ObservableObject {
                 keys[modeKey] = key
                 lastMenuPeriodKeys = keys
             }
+            loadStoreCoupons(force: true)
             await applyPendingCouponIfNeeded()
         }
     }
@@ -2608,6 +2723,154 @@ struct SearchMealsView: View {
     }
 }
 
+// 门店可用券左下角浮窗：只占左下角一块，不挡菜单其他地方点击
+struct StoreCouponFloatingView: View {
+    var width: CGFloat = 302
+    @EnvironmentObject var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var expanded = false
+
+    var totalCount: Int { store.storeCoupons.reduce(0) { $0 + $1.count } }
+    var featured: StoreCoupon? {
+        store.storeCoupons.first(where: { store.mealForCoupon($0.asMyCoupon) != nil })
+            ?? store.storeCoupons.first
+    }
+
+    func image(for coupon: StoreCoupon) -> String {
+        if let meal = store.mealForCoupon(coupon.asMyCoupon), !meal.image.isEmpty {
+            return meal.image
+        }
+        return store.menuImage(forCoupon: coupon.title,
+                               desc: coupon.productNames.joined(separator: "、"))
+    }
+
+    @ViewBuilder
+    func addButton(_ coupon: StoreCoupon) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Task { await store.useStoreCoupon(coupon) }
+        } label: {
+            Image(systemName: "plus")
+                .font(.headline.bold())
+                .foregroundStyle(.black)
+                .frame(width: 34, height: 34)
+                .background(Design.brandYellow, in: Circle())
+        }
+        .buttonStyle(PressScaleButtonStyle())
+        .accessibilityLabel("加购物车：\(coupon.title)")
+    }
+
+    @ViewBuilder
+    func couponLine(_ coupon: StoreCoupon, compact: Bool) -> some View {
+        HStack(spacing: 10) {
+            ProductImageView(image: image(for: coupon), size: compact ? 44 : 56)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(coupon.title)
+                    .font(compact ? .subheadline.bold() : .headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(compact ? 1 : 2)
+                HStack(spacing: 6) {
+                    if !coupon.discountText.isEmpty {
+                        Text(coupon.discountText)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.red)
+                    }
+                    if let price = store.mealForCoupon(coupon.asMyCoupon)?.price {
+                        Text(formatPrice(price))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .strikethrough()
+                    }
+                    if coupon.count > 1 {
+                        Text("共\(coupon.count)张")
+                            .font(.caption.bold())
+                            .foregroundStyle(.orange)
+                    }
+                    if coupon.discountText.isEmpty && !coupon.expireText.isEmpty {
+                        Text("至\(coupon.expireText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            Spacer(minLength: 2)
+            addButton(coupon)
+        }
+    }
+
+    var body: some View {
+        if let featured {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("\(totalCount)张券可用")
+                        .font(.headline.bold())
+                        .foregroundStyle(.black)
+                    Spacer()
+                    Button {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                            expanded.toggle()
+                        }
+                    } label: {
+                        Text(expanded ? "收起" : "更多")
+                            .font(.caption.bold())
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .overlay(Capsule().stroke(Color.black.opacity(0.55)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(expanded ? "收起可用券" : "查看全部可用券")
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+
+                if expanded {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(store.storeCoupons) { coupon in
+                                couponLine(coupon, compact: true)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                if coupon.id != store.storeCoupons.last?.id {
+                                    Divider().padding(.leading, 64)
+                                }
+                            }
+                        }
+                    }
+                    .frame(height: CGFloat(min(store.storeCoupons.count, 4)) * 62)
+                    .background(Color(.systemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                } else {
+                    couponLine(featured, compact: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .background(Color(.systemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                }
+            }
+            .frame(width: width)
+            .background(Design.brandYellow)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(alignment: .bottomLeading) {
+                // 官方浮窗同款小尾巴，指向左下角购物车
+                Rectangle()
+                    .fill(Design.brandYellow)
+                    .frame(width: 14, height: 14)
+                    .rotationEffect(.degrees(45))
+                    .offset(x: 28, y: 6)
+            }
+            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+            .transition(.move(edge: .leading).combined(with: .opacity))
+            .accessibilityElement(children: .contain)
+        }
+    }
+}
+
 struct MenuView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
@@ -2903,6 +3166,17 @@ struct MenuView: View {
                     .ignoresSafeArea()
                     .onTapGesture { showSelected = false }
             }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if !store.storeCoupons.isEmpty && !showSelected && !showCart {
+                StoreCouponFloatingView(width: min(302, geo.size.width - 24))
+                    .padding(.leading, 12)
+                    .padding(.bottom, 18)
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: store.storeCoupons.isEmpty)
+        .task(id: store.storeCouponsKey ?? "") {
+            store.loadStoreCoupons()
         }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 0) {
