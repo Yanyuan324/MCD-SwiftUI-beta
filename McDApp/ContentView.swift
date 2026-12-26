@@ -1,5 +1,14 @@
 import SwiftUI
 import CoreLocation
+import UIKit
+
+struct PressScaleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.85 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+}
 
 struct Store: Identifiable {
     let id: String
@@ -962,6 +971,7 @@ struct MenuView: View {
     @State private var showSelected = false
 
     func tapPlus(_ meal: Meal) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if store.mealSpecCache[meal.code] == true {
             detailRounds = store.mealRoundsCache[meal.code]
             detailMeal = meal
@@ -1102,14 +1112,17 @@ struct MenuView: View {
                     HStack(spacing: 10) {
                         if store.plainQuantity(meal) > 0 {
                             Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 store.setPlainQuantity(meal, max(0, store.plainQuantity(meal) - 1))
                             } label: {
                                 Image(systemName: "minus.circle").font(.title3)
                                     .frame(width: 22, height: 22)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PressScaleButtonStyle())
                             Text("\(store.plainQuantity(meal))")
                                 .frame(minWidth: 18, minHeight: 22)
+                                .contentTransition(.numericText())
+                                .animation(.spring(response: 0.25, dampingFraction: 0.5), value: store.plainQuantity(meal))
                         } else {
                             Color.clear.frame(width: 22, height: 22)
                             Color.clear.frame(width: 18, height: 22)
@@ -1122,7 +1135,7 @@ struct MenuView: View {
                                     .frame(width: 22, height: 22)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressScaleButtonStyle())
                         .disabled(store.checkingSpecCodes.contains(meal.code))
                     }
                     .fixedSize()
