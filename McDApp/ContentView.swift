@@ -965,6 +965,8 @@ final class AppStore: ObservableObject {
     func menuImage(forCoupon name: String, desc: String = "") -> String {
         if name.contains("香芋派") || desc.contains("香芋派") { return "asset:TaroPie" }
         if name.contains("菠萝派") || desc.contains("菠萝派") { return "asset:PineapplePie" }
+        if name.contains("红豆派") || desc.contains("红豆派")
+            || (name.contains("红豆") && name.contains("派")) { return "asset:RedBeanPie" }
         var candidates: [(String, String)] = meals.filter { !$0.image.isEmpty }
             .map { ($0.name, normalizeImageURL($0.image)) }
         let nameCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
@@ -2408,6 +2410,7 @@ struct MealDetailView: View {
         let choiceName = choice.str(["name", "productName", "mealName", "title"])
         if choiceName.contains("香芋派") { return "asset:TaroPie" }
         if choiceName.contains("菠萝派") { return "asset:PineapplePie" }
+        if choiceName.contains("红豆") && choiceName.contains("派") { return "asset:RedBeanPie" }
         let direct = normalizeImageURL(choice.str([
             "image", "imageUrl", "imageURL", "productImage", "productImageUrl",
             "mealImage", "mealImageUrl", "mainImage", "mainImageUrl",
