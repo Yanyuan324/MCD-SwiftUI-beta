@@ -88,6 +88,7 @@ struct CartItem: Identifiable {
     let meal: Meal
     var quantity: Int
     let roundList: JSONValue?
+    var modification: JSONValue? = nil
     let specText: String
     let extraPrice: Double
 }
@@ -152,6 +153,7 @@ final class AppStore: ObservableObject {
     var mealRoundsCache: [String: [JSONValue]] = [:]
     var mealDescriptionCache: [String: String] = [:]
     var mealDetailImageCache: [String: String] = [:]
+    var mealModificationCache: [String: JSONValue] = [:]
     var pickupStore: Store?
     @Published var currentLocation: CLLocation?
 
@@ -209,16 +211,22 @@ final class AppStore: ObservableObject {
             let img = normalizeImageURL(obj.str(["image", "imageUrl", "mainImage", "mainImageUrl", "productImage", "cover", "coverUrl"]))
             if !img.isEmpty { mealDetailImageCache[meal.code] = img; break }
         }
+        for obj in detailObjects {
+            if let mod = ModificationSupport.modification(in: obj) {
+                mealModificationCache[meal.code] = mod
+                break
+            }
+        }
         mealRoundsCache[meal.code] = rounds
-        mealSpecCache[meal.code] = !rounds.isEmpty
+        mealSpecCache[meal.code] = !rounds.isEmpty || mealModificationCache[meal.code] != nil
         return rounds
     }
-    func addSpecItem(meal: Meal, quantity: Int, roundList: JSONValue?, specText: String, extraPrice: Double) {
+    func addSpecItem(meal: Meal, quantity: Int, roundList: JSONValue?, modification: JSONValue? = nil, specText: String, extraPrice: Double) {
         let id = meal.code + "|" + specText
         if let i = cartItems.firstIndex(where: { $0.id == id }) {
             cartItems[i].quantity += quantity
         } else {
-            cartItems.append(CartItem(id: id, meal: meal, quantity: quantity, roundList: roundList, specText: specText, extraPrice: extraPrice))
+            cartItems.append(CartItem(id: id, meal: meal, quantity: quantity, roundList: roundList, modification: modification, specText: specText, extraPrice: extraPrice))
         }
     }
 
@@ -417,6 +425,7 @@ final class AppStore: ObservableObject {
         mealRoundsCache = [:]
         mealDescriptionCache = [:]
         mealDetailImageCache = [:]
+        mealModificationCache = [:]
         checkingSpecCodes = []
         run {
             _ = store
@@ -502,6 +511,7 @@ final class AppStore: ObservableObject {
                     "quantity": .number(Double(item.quantity))
                 ]
                 if let rl = item.roundList { obj["roundList"] = rl }
+                if let mod = item.modification { obj["modification"] = mod }
                 return .object(obj)
             })
         return args
@@ -1160,7 +1170,7 @@ struct MenuView: View {
         Task {
             do {
                 let rounds = try await store.fetchMealRounds(meal)
-                if rounds.isEmpty {
+                if rounds.isEmpty && store.mealModificationCache[meal.code] == nil {
                     store.setPlainQuantity(meal, min(20, store.plainQuantity(meal) + 1))
                 } else {
                     detailRounds = rounds
@@ -1429,6 +1439,183 @@ struct MenuView: View {
     }
 }
 
+
+enum ModificationSupport {
+    static func modification(in obj: JSONValue) -> JSONValue? {
+        for key in ["modification", "modify", "customization", "customisation", "customize", "modifications"] {
+            if let mod = obj.dict[key], !groups(mod).isEmpty { return mod }
+        }
+        return nil
+    }
+    static func groups(_ mod: JSONValue) -> [JSONValue] {
+        let list = mod.dict["items"]?.list ?? mod.dict["groups"]?.list ?? mod.dict["options"]?.list
+            ?? mod.dict["list"]?.list ?? mod.list
+        return list.filter { !values($0).isEmpty }
+    }
+    static func values(_ group: JSONValue) -> [JSONValue] {
+        group.dict["values"]?.list ?? group.dict["options"]?.list ?? group.dict["choices"]?.list
+            ?? group.dict["list"]?.list ?? group.dict["items"]?.list ?? []
+    }
+    static func groupName(_ group: JSONValue) -> String {
+        let n = group.str(["name", "title", "groupName", "label"])
+        return n.isEmpty ? "特制" : n
+    }
+    static func valueName(_ v: JSONValue) -> String {
+        let n = v.str(["name", "title", "label", "valueName"])
+        return n.isEmpty ? v.str(["code"]) : n
+    }
+    static func valueID(_ v: JSONValue) -> String {
+        [v.str(["code", "valueCode", "id"]), v.str(["selectedKey", "key", "valueKey"]), valueName(v)].joined(separator: "|")
+    }
+    static func maxValues(_ group: JSONValue) -> Int {
+        Int(group.field(["maxValues", "max", "maxCount"])?.number ?? 0)
+    }
+    static func minValues(_ group: JSONValue) -> Int {
+        Int(group.field(["minValues", "min", "minCount"])?.number ?? 0)
+    }
+    static func isDefault(_ v: JSONValue) -> Bool {
+        if !v.str(["unselectedKey"]).isEmpty { return true }
+        if (v.field(["isDefault", "defaultSelected", "selected", "isSelected"])?.number ?? 0) == 1 { return true }
+        if case .bool(true) = v.field(["isDefault", "defaultSelected", "selected", "isSelected"]) ?? .null { return true }
+        if (v.field(["quantity"])?.number ?? 0) > 0 { return true }
+        return false
+    }
+    static func defaultSelection(_ mod: JSONValue) -> Set<String> {
+        var result: Set<String> = []
+        for group in groups(mod) {
+            let vs = values(group)
+            var picked = vs.filter { isDefault($0) }
+            if picked.isEmpty, maxValues(group) == 1 || minValues(group) >= 1 {
+                if let std = vs.first(where: { valueName($0).contains("标准") || valueName($0).contains("正常") }) {
+                    picked = [std]
+                } else if let first = vs.first {
+                    picked = [first]
+                }
+            }
+            for v in picked { result.insert(valueID(v)) }
+        }
+        return result
+    }
+    static func price(_ v: JSONValue) -> Double {
+        let n = v.field(["diffPrice", "addPrice", "extraPrice", "price"])?.number ?? 0
+        return abs(n) >= 1000 ? n / 100 : n
+    }
+    static func extraPrice(_ mod: JSONValue, selection: Set<String>) -> Double {
+        let defaults = defaultSelection(mod)
+        var total = 0.0
+        for group in groups(mod) {
+            for v in values(group) {
+                let id = valueID(v)
+                if selection.contains(id) && !defaults.contains(id) { total += price(v) }
+                if !selection.contains(id) && defaults.contains(id) && v.str(["unselectedKey"]).isEmpty { total -= price(v) }
+            }
+        }
+        return total
+    }
+    static func changedText(_ mod: JSONValue, selection: Set<String>) -> [String] {
+        let defaults = defaultSelection(mod)
+        var out: [String] = []
+        for group in groups(mod) {
+            for v in values(group) {
+                let id = valueID(v)
+                let name = valueName(v)
+                if selection.contains(id) && !defaults.contains(id) {
+                    out.append(name)
+                } else if !selection.contains(id) && defaults.contains(id) {
+                    out.append(name.hasPrefix("去") || name.hasPrefix("不要") ? name : "去\(name)")
+                }
+            }
+        }
+        return out
+    }
+    static func payload(_ mod: JSONValue, selection: Set<String>) -> JSONValue? {
+        if selection == defaultSelection(mod) { return nil }
+        var out: [JSONValue] = []
+        for group in groups(mod) {
+            let vs = values(group)
+            let hasUnselected = vs.contains { !$0.str(["unselectedKey"]).isEmpty }
+            for v in vs {
+                let selected = selection.contains(valueID(v))
+                if !hasUnselected && !selected { continue }
+                var obj: [String: JSONValue] = [
+                    "code": .string(v.str(["code", "valueCode", "id"])),
+                    "quantity": .number(1)
+                ]
+                let key = selected
+                    ? v.str(["selectedKey", "key", "valueKey"])
+                    : v.str(["unselectedKey"])
+                if !key.isEmpty { obj["key"] = .string(key) }
+                out.append(.object(obj))
+            }
+        }
+        if out.isEmpty { return nil }
+        return .object(["values": .array(out)])
+    }
+}
+
+struct ModificationSheet: View {
+    @Environment(\.dismiss) var dismiss
+    let title: String
+    let modification: JSONValue
+    @Binding var selection: Set<String>
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(ModificationSupport.groups(modification).enumerated()), id: \.offset) { _, group in
+                    Section(ModificationSupport.groupName(group)) {
+                        ForEach(Array(ModificationSupport.values(group).enumerated()), id: \.offset) { _, v in
+                            let id = ModificationSupport.valueID(v)
+                            let selected = selection.contains(id)
+                            Button {
+                                toggle(group: group, id: id)
+                            } label: {
+                                HStack {
+                                    Text(ModificationSupport.valueName(v)).foregroundStyle(.primary)
+                                    Spacer()
+                                    let price = ModificationSupport.price(v)
+                                    if price != 0 && !ModificationSupport.isDefault(v) {
+                                        Text("+ \(formatPrice(price))").font(.subheadline).foregroundStyle(.orange)
+                                    }
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(selected ? .orange : .secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("\(title)特制")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+    func toggle(group: JSONValue, id: String) {
+        let maxV = ModificationSupport.maxValues(group)
+        let minV = ModificationSupport.minValues(group)
+        let groupIDs = Set(ModificationSupport.values(group).map { ModificationSupport.valueID($0) })
+        if maxV == 1 {
+            selection.subtract(groupIDs)
+            selection.insert(id)
+            return
+        }
+        if selection.contains(id) {
+            if selection.intersection(groupIDs).count > minV { selection.remove(id) }
+        } else {
+            if maxV <= 0 || selection.intersection(groupIDs).count < maxV { selection.insert(id) }
+        }
+    }
+}
+
+struct ModificationTarget: Identifiable {
+    let id: String
+    let title: String
+    let modification: JSONValue
+}
+
 struct MealDetailView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
@@ -1439,6 +1626,8 @@ struct MealDetailView: View {
     @State private var quantity = 1
     @State private var loading: Bool
     @State private var loadError: String?
+    @State private var modSelections: [String: Set<String>] = [:]
+    @State private var modTarget: ModificationTarget?
 
     init(meal: Meal, initialRounds: [JSONValue]? = nil) {
         self.meal = meal
@@ -1523,11 +1712,37 @@ struct MealDetailView: View {
         return Double(cleaned) ?? 0
     }
     var extraTotal: Double {
-        rounds.enumerated().reduce(0) { sum, pair in
+        var total = rounds.enumerated().reduce(0) { sum, pair in
             let cs = choices(pair.element)
             guard let idx = picks[pair.offset], cs.indices.contains(idx) else { return sum }
             return sum + diff(cs[idx])
         }
+        if let mod = topModification {
+            total += ModificationSupport.extraPrice(mod, selection: selection(for: "top", mod: mod))
+        }
+        for (ri, round) in rounds.enumerated() {
+            let cs = choices(round)
+            guard let idx = picks[ri], cs.indices.contains(idx),
+                  let mod = ModificationSupport.modification(in: cs[idx]) else { continue }
+            total += ModificationSupport.extraPrice(mod, selection: selection(for: contextID(ri, idx, cs[idx]), mod: mod))
+        }
+        return total
+    }
+    var topModification: JSONValue? { store.mealModificationCache[meal.code] }
+    func contextID(_ ri: Int, _ ci: Int, _ choice: JSONValue) -> String {
+        "r\(ri)c\(ci)-" + choice.str(["code", "productCode"])
+    }
+    func selection(for context: String, mod: JSONValue) -> Set<String> {
+        modSelections[context] ?? ModificationSupport.defaultSelection(mod)
+    }
+    func selectionBinding(for target: ModificationTarget) -> Binding<Set<String>> {
+        Binding(
+            get: { modSelections[target.id] ?? ModificationSupport.defaultSelection(target.modification) },
+            set: { modSelections[target.id] = $0 }
+        )
+    }
+    func modText(context: String, mod: JSONValue) -> String {
+        ModificationSupport.changedText(mod, selection: selection(for: context, mod: mod)).joined(separator: "、")
     }
 
     var detailDescription: String { store.mealDescriptionCache[meal.code] ?? "" }
@@ -1555,18 +1770,34 @@ struct MealDetailView: View {
                 guard let idx = picks[ri], cs.indices.contains(idx) else { continue }
                 let choice = cs[idx]
                 let roundId = round.str(["round", "roundId", "id"])
+                var comboItem: [String: JSONValue] = [
+                    "code": .string(choice.str(["code", "productCode"])),
+                    "quantity": .number(1)
+                ]
+                var part = choice.str(["name", "productName"])
+                if let mod = ModificationSupport.modification(in: choice) {
+                    let context = contextID(ri, idx, choice)
+                    if let payload = ModificationSupport.payload(mod, selection: selection(for: context, mod: mod)) {
+                        comboItem["modification"] = payload
+                    }
+                    let text = modText(context: context, mod: mod)
+                    if !text.isEmpty { part += "（特制：\(text)）" }
+                }
                 arr.append(.object([
                     "round": .string(roundId.isEmpty ? "\(ri + 1)" : roundId),
-                    "comboItemList": .array([.object([
-                        "code": .string(choice.str(["code", "productCode"])),
-                        "quantity": .number(1)
-                    ])])
+                    "comboItemList": .array([.object(comboItem)])
                 ]))
-                specParts.append(choice.str(["name", "productName"]))
+                specParts.append(part)
             }
             roundList = .array(arr)
         }
-        store.addSpecItem(meal: meal, quantity: quantity, roundList: roundList,
+        var topPayload: JSONValue?
+        if let mod = topModification {
+            topPayload = ModificationSupport.payload(mod, selection: selection(for: "top", mod: mod))
+            let text = modText(context: "top", mod: mod)
+            if !text.isEmpty { specParts.append("特制：\(text)") }
+        }
+        store.addSpecItem(meal: meal, quantity: quantity, roundList: roundList, modification: topPayload,
                           specText: specParts.joined(separator: "、"), extraPrice: extraTotal)
         dismiss()
     }
@@ -1639,10 +1870,31 @@ struct MealDetailView: View {
                         if loading {
                             HStack { ProgressView(); Text("加载规格…") }
                                 .padding(.vertical, 12)
-                        } else if rounds.isEmpty {
+                        } else if rounds.isEmpty && topModification == nil {
                             Text(loadError ?? "这个餐品没有可选规格，直接加入购物车就行")
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 12)
+                        }
+                        if let mod = topModification {
+                            HStack(spacing: 10) {
+                                Button {
+                                    modTarget = ModificationTarget(id: "top", title: meal.name, modification: mod)
+                                } label: {
+                                    Text("特制")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 22)
+                                        .padding(.vertical, 8)
+                                        .background(Color.yellow)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                                let text = modText(context: "top", mod: mod)
+                                if !text.isEmpty {
+                                    Text(text).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
                         }
                         ForEach(Array(rounds.enumerated()), id: \.offset) { ri, round in
                             let roundName = round.str(["name", "title", "roundName"])
@@ -1654,6 +1906,7 @@ struct MealDetailView: View {
                                           alignment: .leading, spacing: 12) {
                                     ForEach(Array(choices(round).enumerated()), id: \.offset) { ci, choice in
                                         let selected = picks[ri] == ci
+                                        VStack(spacing: 6) {
                                         Button { picks[ri] = ci } label: {
                                             VStack(spacing: 6) {
                                                 ProductImageView(image: choiceImage(choice), size: 72)
@@ -1698,6 +1951,31 @@ struct MealDetailView: View {
                                             }
                                         }
                                         .buttonStyle(.plain)
+                                        if selected, let mod = ModificationSupport.modification(in: choice) {
+                                            Button {
+                                                modTarget = ModificationTarget(
+                                                    id: contextID(ri, ci, choice),
+                                                    title: choice.str(["name", "productName"]),
+                                                    modification: mod)
+                                            } label: {
+                                                Text("特制")
+                                                    .font(.subheadline.bold())
+                                                    .foregroundStyle(.black)
+                                                    .frame(maxWidth: .infinity)
+                                                    .padding(.vertical, 8)
+                                                    .background(Color.yellow)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            }
+                                            .buttonStyle(.plain)
+                                            let text = modText(context: contextID(ri, ci, choice), mod: mod)
+                                            if !text.isEmpty {
+                                                Text(text)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .multilineTextAlignment(.center)
+                                            }
+                                        }
+                                        }
                                     }
                                 }
                             }
@@ -1739,6 +2017,11 @@ struct MealDetailView: View {
                     loadError = "规格加载失败：\(error.localizedDescription)"
                 }
                 loading = false
+            }
+            .sheet(item: $modTarget) { target in
+                ModificationSheet(title: target.title, modification: target.modification,
+                                  selection: selectionBinding(for: target))
+                    .presentationDetents([.medium, .large])
             }
         }
     }
