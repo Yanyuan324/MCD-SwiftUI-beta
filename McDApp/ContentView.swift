@@ -109,7 +109,14 @@ final class AppStore: ObservableObject {
     @Published var selectedStore: Store?
     @Published var meals: [Meal] = []
     @Published var categoryImages: [String: String] = [:]
-    @Published var cartItems: [CartItem] = []
+    @Published var pickupCartItems: [CartItem] = []
+    @Published var deliveryCartItems: [CartItem] = []
+    var cartItems: [CartItem] {
+        get { isDelivery ? deliveryCartItems : pickupCartItems }
+        set {
+            if isDelivery { deliveryCartItems = newValue } else { pickupCartItems = newValue }
+        }
+    }
     @Published var busy = false
     @Published var errorText: String?
     @Published var priceText: String?
@@ -403,11 +410,12 @@ final class AppStore: ObservableObject {
                 errorText = "这个地址没有可配送的餐厅，换个地址试试"
                 return false
             }
+            let wasDelivery = isDelivery
             if !isDelivery { pickupStore = selectedStore }
             selectedAddress = addr
             selectedStore = first
             isDelivery = true
-            cartItems = []
+            if wasDelivery { cartItems = [] }
             do { try await loadMenuAsync() } catch {
                 errorText = "菜单加载失败：\(error.localizedDescription)"
             }
@@ -423,7 +431,6 @@ final class AppStore: ObservableObject {
         if let s = pickupStore ?? stores.first {
             selectedStore = s
         }
-        cartItems = []
         loadMenu()
     }
 
