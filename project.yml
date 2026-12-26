@@ -15,7 +15,7 @@ targets:
         LSApplicationQueriesSchemes:
           - mcdapp
           - mqq
-          - mqqwpa
+          - mqqapi
           - loadcontroller
           - altstore
           - sidestore
