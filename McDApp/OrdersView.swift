@@ -556,10 +556,10 @@ struct OrdersView: View {
         .navigationTitle("我的订单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            Button("刷新") { store.loadMine() }
+            Button("刷新") { store.loadOrders() }
         }
         .sheet(item: $store.payRequest) { req in PaySheetView(url: req.url) }
-        .task { if store.orders.isEmpty && store.mallOrders.isEmpty { store.loadMine() } }
+        .onAppear { if !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.busy { store.loadOrders() } }
     }
 
     @ViewBuilder
