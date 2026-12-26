@@ -20,7 +20,6 @@ struct Store: Identifiable {
     let distance: Double?
     var latitude: Double? = nil
     var longitude: Double? = nil
-    var image: String = ""
     var distanceText: String {
         guard let d = distance, d > 0 else { return "" }
         return d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000)
@@ -259,8 +258,7 @@ final class AppStore: ObservableObject {
                     beCode: item.str(["beCode"]),
                     distance: item.field(["distance"])?.number,
                     latitude: item.field(["latitude", "lat", "storeLatitude", "poiLatitude", "y"])?.number,
-                    longitude: item.field(["longitude", "lng", "lon", "storeLongitude", "poiLongitude", "x"])?.number,
-                    image: findImageURL(item)
+                    longitude: item.field(["longitude", "lng", "lon", "storeLongitude", "poiLongitude", "x"])?.number
                 ))
             }
         }
@@ -1189,7 +1187,6 @@ struct StorePickerView: View {
                                 dismiss()
                             } label: {
                                 HStack(spacing: 12) {
-                                    ProductImageView(image: s.image, size: 56)
                                     VStack(alignment: .leading) {
                                         Text(s.name).foregroundStyle(.primary)
                                         if !s.address.isEmpty {
@@ -1242,7 +1239,6 @@ struct SearchStoresView: View {
                             dismiss()
                         } label: {
                             HStack(spacing: 12) {
-                                ProductImageView(image: s.image, size: 56)
                                 VStack(alignment: .leading) {
                                     Text(s.name).foregroundStyle(.primary)
                                     if !s.address.isEmpty {
