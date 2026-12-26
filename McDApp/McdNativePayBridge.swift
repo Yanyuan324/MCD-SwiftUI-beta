@@ -39,6 +39,8 @@ final class McdNativeWalletBridge: ObservableObject {
     @Published var isLoggingIn = false
     @Published var isRefreshing = false
     @Published var isPaying = false
+    @Published var isReconcilingExternal = false
+    @Published var isCheckingBalance = false
     @Published var walletBalanceCents: Int?
     @Published var statusText: String?
     @Published var loginStatus: String?
@@ -50,9 +52,26 @@ final class McdNativeWalletBridge: ObservableObject {
     private var material: McdSigningMaterial?
     private var loginClient: McdLoginClient?
     private var pendingExternalOrder: (orderId: String, payId: String)?
+    private var accountGeneration = 0
+    private static let pendingExternalKey = "mcdPendingExternalOrderV1"
 
     private init() {
         activationAvailable = Bundle.main.url(forResource: "McdBootstrap", withExtension: "json") != nil
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.pendingExternalKey) as? [String: String],
+           let orderId = saved["orderId"], let payId = saved["payId"],
+           !orderId.isEmpty, !payId.isEmpty {
+            pendingExternalOrder = (orderId, payId)
+        }
+    }
+
+    private func persistPendingExternal(orderId: String, payId: String) {
+        pendingExternalOrder = (orderId, payId)
+        UserDefaults.standard.set(["orderId": orderId, "payId": payId], forKey: Self.pendingExternalKey)
+    }
+
+    private func clearPendingExternal() {
+        pendingExternalOrder = nil
+        UserDefaults.standard.removeObject(forKey: Self.pendingExternalKey)
     }
 
     func loadConfiguration() async {
@@ -112,6 +131,8 @@ final class McdNativeWalletBridge: ObservableObject {
 
     func importProvisioning(_ json: String) async -> Bool {
         do {
+            accountGeneration += 1
+            clearPendingExternal()
             guard let data = json.data(using: .utf8), !data.isEmpty else {
                 provisioningMessage = "配置内容为空"
                 return false
@@ -181,6 +202,7 @@ final class McdNativeWalletBridge: ObservableObject {
     }
 
     func clearProvisioning() async {
+        accountGeneration += 1
         for account in ["signing-material", "official-session", "login-key", "login-device"] {
             try? McdKeychain.delete(account: account)
         }
@@ -188,7 +210,7 @@ final class McdNativeWalletBridge: ObservableObject {
         loginClient = nil
         session = nil
         material = nil
-        pendingExternalOrder = nil
+        clearPendingExternal()
         configured = false
         isLoggedIn = false
         loginAvailable = false
@@ -215,7 +237,11 @@ final class McdNativeWalletBridge: ObservableObject {
             loginStatus = "验证码短信已发送，请查看本人手机；验证码只提交一次"
             return true
         } catch {
-            smsRequested = false
+            // A transport-unknown send may have reached the phone; the login
+            // client deliberately retained it, so keep OTP entry available.
+            if case McdLoginError.transportUnknown = error {
+                smsRequested = true
+            }
             loginStatus = error.localizedDescription
             return false
         }
@@ -231,6 +257,7 @@ final class McdNativeWalletBridge: ObservableObject {
         defer { isLoggingIn = false }
         do {
             let result = try await loginClient.submitCode(code)
+            accountGeneration += 1
             try McdKeychain.save(result.session, account: "official-session")
             try? McdKeychain.delete(account: "mcd-native-refresh-claimed")
             await loadConfiguration()
@@ -267,10 +294,16 @@ final class McdNativeWalletBridge: ObservableObject {
             return false
         }
         defaults.set(fingerprint, forKey: claimKey)
+        let generation = accountGeneration
         isRefreshing = true
         defer { isRefreshing = false }
         do {
             let next = try await McdSessionRefresher(material: material).refresh(current)
+            // A newer import/SMS login/clear wins over this older in-flight refresh.
+            guard generation == accountGeneration else {
+                defaults.removeObject(forKey: claimKey)
+                return false
+            }
             // Commit the rotated candidate before doing any other work.
             try McdKeychain.save(next, account: "official-session")
             session = next
@@ -281,20 +314,27 @@ final class McdNativeWalletBridge: ObservableObject {
             loginStatus = "登录会话已安全续期"
             return true
         } catch {
-            loginStatus = error.localizedDescription
+            if generation == accountGeneration { loginStatus = error.localizedDescription }
             return false
         }
     }
 
     func refreshWalletBalance() async {
+        guard !isCheckingBalance else { return }
+        isCheckingBalance = true
+        defer { isCheckingBalance = false }
+        await fetchWalletBalance(allowRefresh: true)
+    }
+
+    private func fetchWalletBalance(allowRefresh: Bool) async {
         guard let client else { return }
         do {
             let cents = try await client.walletBalanceCents()
             walletBalanceCents = cents
             loginStatus = "官方账号在线，麦钱包余额 \(yuan(cents))"
-        } catch McdNativePayError.sessionExpired {
+        } catch McdNativePayError.sessionExpired where allowRefresh {
             loginStatus = "官方登录已过期，正在尝试刷新…"
-            if await refreshSession() { await refreshWalletBalance() }
+            if await refreshSession() { await fetchWalletBalance(allowRefresh: false) }
         } catch {
             loginStatus = error.localizedDescription
         }
@@ -410,7 +450,9 @@ final class McdNativeWalletBridge: ObservableObject {
             )
             switch instruction {
             case .alipay(let payload):
-                pendingExternalOrder = (orderId, resolvedPayId)
+                // Persist before leaving the app so a cold return can still
+                // reconcile the original order and never prepare a second one.
+                persistPendingExternal(orderId: orderId, payId: resolvedPayId)
                 statusText = "正在打开支付宝，请在支付宝中确认付款…"
                 McdAlipayLauncher.pay(orderInfo: payload.orderInfo)
             case .wechat:
@@ -436,17 +478,17 @@ final class McdNativeWalletBridge: ObservableObject {
 
     func receiveAlipayResult(status: String, memo: String?) {
         guard let pending = pendingExternalOrder else { return }
-        pendingExternalOrder = nil
+        clearPendingExternal()
         Task { await reconcileExternal(orderId: pending.orderId, payId: pending.payId, sdkStatus: status) }
     }
 
     private func reconcileExternal(orderId: String, payId: String, sdkStatus: String) async {
-        guard !isPaying, let client else {
+        guard let client else {
             statusText = "支付宝已返回（状态 \(sdkStatus)），请刷新官方订单核对，不要重复付款"
             return
         }
-        isPaying = true
-        defer { isPaying = false }
+        isReconcilingExternal = true
+        defer { isReconcilingExternal = false }
         statusText = sdkStatus == "9000" ? "支付宝返回成功，正在向官方收银台核对…" : "正在核对官方订单状态…"
         var outcome = await client.reconcileRemembered(orderId: orderId, payId: payId)
         for delay in [0.8, 1.5, 2.5] {
