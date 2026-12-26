@@ -2603,18 +2603,28 @@ struct MealDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ZStack(alignment: .topLeading) {
-                        Color.black
                         if let url = URL(string: normalizeImageURL(heroImage)),
                            normalizeImageURL(heroImage).hasPrefix("http") {
                             AsyncImage(url: url) { img in
+                                img.resizable().scaledToFill()
+                            } placeholder: {
+                                Color(.systemGray6)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 300)
+                            .clipped()
+                            .scaleEffect(1.25)
+                            .blur(radius: 36)
+                            .overlay(Color.white.opacity(0.12))
+                            AsyncImage(url: url) { img in
                                 img.resizable().scaledToFit()
                             } placeholder: {
-                                Color.black
+                                Color.clear
                             }
                             .frame(maxWidth: .infinity)
                             .frame(height: 300)
                         } else {
-                            Color.black.frame(height: 180)
+                            Color(.systemGray6).frame(height: 180)
                         }
                         Button { dismiss() } label: {
                             Image(systemName: "chevron.left")
