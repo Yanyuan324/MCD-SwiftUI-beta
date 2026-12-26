@@ -1365,11 +1365,100 @@ struct CartView: View {
     }
 }
 
+
+// 递归找字段（昵称/头像），按 keys 优先级
+func findField(_ value: JSONValue, keys: [String], depth: Int = 0) -> String {
+    guard depth < 8 else { return "" }
+    for k in keys {
+        if let v = value.dict[k]?.text, !v.isEmpty { return v }
+    }
+    switch value {
+    case .object(let d):
+        for v in d.values {
+            let r = findField(v, keys: keys, depth: depth + 1)
+            if !r.isEmpty { return r }
+        }
+    case .array(let a):
+        for v in a {
+            let r = findField(v, keys: keys, depth: depth + 1)
+            if !r.isEmpty { return r }
+        }
+    default:
+        break
+    }
+    return ""
+}
+
+// 官方积分图标样式：金币叠层，自绘近似
+struct CoinStackIcon: View {
+    var body: some View {
+        ZStack {
+            ForEach(0..<3, id: \.self) { i in
+                Ellipse()
+                    .stroke(Color.black, lineWidth: 1.6)
+                    .frame(width: 20, height: 7)
+                    .offset(y: CGFloat(i) * 4 - 4)
+            }
+        }
+        .frame(width: 22, height: 18)
+    }
+}
+
 struct MineView: View {
     @EnvironmentObject var store: AppStore
+
+    // query-my-account 大概率只返回积分字段，没有昵称/头像；有就显示，没有用占位
+    private var nickname: String {
+        guard let acc = store.account else { return "麦当当用户" }
+        let v = findField(acc, keys: ["nickName", "nickname", "userName", "memberName", "name"])
+        return v.isEmpty ? "麦当当用户" : v
+    }
+    private var avatarURL: URL? {
+        guard let acc = store.account else { return nil }
+        let v = findField(acc, keys: ["avatarUrl", "avatar", "headImgUrl", "headImg", "headImage", "portrait", "photoUrl", "iconUrl"])
+        return v.hasPrefix("http") ? URL(string: v) : nil
+    }
+    private var pointsText: String {
+        guard let acc = store.account else { return "--" }
+        let d = acc.dict["data"] ?? acc
+        let v = d.str(["availablePoint"])
+        return v.isEmpty ? "--" : v
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    HStack(spacing: 14) {
+                        if let url = avatarURL {
+                            AsyncImage(url: url) { img in
+                                img.resizable().scaledToFill()
+                            } placeholder: {
+                                Image(systemName: "person.crop.circle.fill")
+                                    .resizable().foregroundStyle(.gray)
+                            }
+                            .frame(width: 64, height: 64)
+                            .clipShape(Circle())
+                        } else {
+                            Image(systemName: "person.crop.circle.fill")
+                                .resizable()
+                                .frame(width: 64, height: 64)
+                                .foregroundStyle(.gray)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(nickname)
+                                .font(.title2.bold())
+                            HStack(spacing: 5) {
+                                CoinStackIcon()
+                                Text(pointsText)
+                                    .font(.title3.bold())
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 6)
+                    .listRowBackground(Color(red: 1, green: 0.78, blue: 0))
+                }
                 Section("积分") {
                     if let acc = store.account {
                         let d = acc.dict["data"] ?? acc
