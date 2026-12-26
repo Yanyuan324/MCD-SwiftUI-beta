@@ -14,6 +14,37 @@ struct PressScaleButtonStyle: ButtonStyle {
 struct StorePeriodOption {
     let date: String
     let text: String
+    var today: Bool = false
+}
+
+// 门店可预约窗口：reservationTimeOptions 原文时间，不做时段还原
+struct ReservationWindow: Identifiable {
+    let id: String
+    let dateText: String
+    let periodName: String
+    let start: Date
+    let end: Date
+    var slots: [Date] {
+        let cal = Calendar.current
+        var first = start
+        let minute = cal.component(.minute, from: first)
+        let add = (15 - minute % 15) % 15
+        if add > 0 { first = cal.date(byAdding: .minute, value: add, to: first) ?? first }
+        var out: [Date] = []
+        var slot = first
+        while slot <= end {
+            if slot > Date() { out.append(slot) }
+            guard let next = cal.date(byAdding: .minute, value: 15, to: slot) else { break }
+            slot = next
+        }
+        return out
+    }
+}
+
+struct ReservationSelection {
+    let date: Date
+    let storeCode: String
+    var addressID: String? = nil
 }
 
 struct Store: Identifiable {
@@ -27,6 +58,7 @@ struct Store: Identifiable {
     var longitude: Double? = nil
     // 门店接口 reservationTimeOptions：如「早餐(05:14至10:15),午餐(10:44至14:15)」，各店时间不同
     var periodOptions: [StorePeriodOption] = []
+    var reservation: Bool = false
     var distanceText: String {
         guard let d = distance, d > 0 else { return "" }
         return d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000)
@@ -187,6 +219,88 @@ final class AppStore: ObservableObject {
                 updateCurrentMealPeriod()
             }
         }
+    }
+    @Published var pickupReservation: ReservationSelection?
+    @Published var deliveryReservation: ReservationSelection?
+    var reservationDate: Date? {
+        let selection = isDelivery ? deliveryReservation : pickupReservation
+        guard let selection, selection.date > Date(),
+              selection.storeCode == selectedStore?.storeCode else { return nil }
+        if isDelivery, let addressID = selection.addressID,
+           addressID != selectedAddress?.id { return nil }
+        return selection.date
+    }
+    var reservationText: String {
+        guard let date = reservationDate else { return "立即" }
+        return Self.reservationDisplayText(date)
+    }
+    static func reservationDisplayText(_ date: Date) -> String {
+        let cal = Calendar.current
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if cal.isDateInToday(date) { return "今天 \(time)" }
+        if cal.isDateInTomorrow(date) { return "明天 \(time)" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 HH:mm"
+        return f.string(from: date)
+    }
+    static func reservationArgumentText(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: date)
+    }
+    func setReservation(_ date: Date?) {
+        if let date, let store = selectedStore {
+            let selection = ReservationSelection(
+                date: date, storeCode: store.storeCode,
+                addressID: isDelivery ? selectedAddress?.id : nil)
+            if isDelivery { deliveryReservation = selection } else { pickupReservation = selection }
+        } else if isDelivery {
+            deliveryReservation = nil
+        } else {
+            pickupReservation = nil
+        }
+        priceText = nil
+        payURL = nil
+        lastOrderedFingerprint = nil
+        scheduleMealPeriodMonitoring()
+        loadMenu()
+    }
+    func reservationWindows() -> [ReservationWindow] {
+        guard let store = selectedStore else { return [] }
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.dateFormat = "yyyy-MM-dd"
+        func minutes(_ text: String) -> Int? {
+            let parts = text.split(separator: ":").compactMap { Int($0) }
+            guard parts.count == 2 else { return nil }
+            return parts[0] * 60 + parts[1]
+        }
+        var out: [ReservationWindow] = []
+        for option in store.periodOptions.sorted(by: { $0.date < $1.date }) {
+            guard let day = dateFormatter.date(from: option.date),
+                  let regex = try? NSRegularExpression(pattern: "([^,，()]+)\\(([^)]+)\\)")
+            else { continue }
+            let text = option.text as NSString
+            for match in regex.matches(in: option.text,
+                                       range: NSRange(location: 0, length: text.length)) {
+                let name = text.substring(with: match.range(at: 1))
+                    .trimmingCharacters(in: .whitespaces)
+                for range in text.substring(with: match.range(at: 2)).split(separator: ",") {
+                    let ends = range.split(separator: "至").map(String.init)
+                    guard ends.count == 2, let startMin = minutes(ends[0]),
+                          let endMin = minutes(ends[1]) else { continue }
+                    let start = day.addingTimeInterval(TimeInterval(startMin * 60))
+                    let end = day.addingTimeInterval(TimeInterval(endMin * 60 + 59))
+                    guard end > Date() else { continue }
+                    out.append(ReservationWindow(
+                        id: "\(option.date)|\(name)|\(startMin)|\(endMin)",
+                        dateText: option.date, periodName: name, start: start, end: end))
+                }
+            }
+        }
+        return out.sorted { $0.start < $1.start }
     }
     @Published var currentMealPeriod: MealPeriod?
     @Published var nextMealPeriod: MealPeriod?
@@ -427,6 +541,15 @@ final class AppStore: ObservableObject {
                 guard let self, self.selectedStore?.storeCode == storeCode else { return }
                 let now = Date()
                 self.updateCurrentMealPeriod(now: now)
+                if let reservation = self.reservationDate {
+                    if now >= reservation {
+                        self.setReservation(nil)
+                        return
+                    }
+                    let sleep = min(max(reservation.timeIntervalSince(now), 1), 3600)
+                    try? await Task.sleep(nanoseconds: UInt64(sleep * 1_000_000_000))
+                    continue
+                }
                 if let current = self.currentMealPeriod {
                     let remain = current.end.timeIntervalSince(now)
                     if remain <= 300 {
@@ -476,7 +599,7 @@ final class AppStore: ObservableObject {
             warnMealPeriodEndingSoon(current)
         }
         scheduleMealPeriodMonitoring()
-        if !meals.isEmpty, let current = currentMealPeriod {
+        if reservationDate == nil, !meals.isEmpty, let current = currentMealPeriod {
             let modeKey = "\(selectedStore?.storeCode ?? "")|\(isDelivery ? "delivery" : "pickup")"
             if let last = lastMenuPeriodKeys[modeKey], last != mealPeriodKey(current) {
                 loadMenu()
@@ -500,6 +623,7 @@ final class AppStore: ObservableObject {
            !fresh.periodOptions.isEmpty {
             var updated = current
             updated.periodOptions = fresh.periodOptions
+            updated.reservation = fresh.reservation
             selectedStore = updated
             if !isDelivery { pickupStore = updated }
         }
@@ -563,7 +687,7 @@ final class AppStore: ObservableObject {
         if !removed.isEmpty {
             cartItems = kept
             lastPeriodRemovedNames = removed
-            autoClaimText = "时段变了，失效餐品已移出购物车：\(removed.joined(separator: "、"))"
+            autoClaimText = "菜单时段变了，失效餐品已移出购物车：\(removed.joined(separator: "、"))"
         }
     }
 
@@ -696,8 +820,11 @@ final class AppStore: ObservableObject {
                     longitude: item.field(["longitude", "lng", "lon", "storeLongitude", "poiLongitude", "x"])?.number,
                     periodOptions: (item.dict["reservationTimeOptions"]?.list ?? []).compactMap { option in
                         let text = option.str(["reservationOptionText"])
-                        return text.isEmpty ? nil : StorePeriodOption(date: option.str(["date"]), text: text)
-                    }
+                        return text.isEmpty ? nil : StorePeriodOption(
+                            date: option.str(["date"]), text: text,
+                            today: option.dict["today"]?.text == "是")
+                    },
+                    reservation: item.dict["reservation"]?.text == "是"
                 ))
             }
         }
@@ -774,12 +901,15 @@ final class AppStore: ObservableObject {
         if isDelivery, let be = selectedStore?.beCode, !be.isEmpty {
             args["beCode"] = .string(be)
         }
+        if let reservationDate {
+            args["reservationDate"] = .string(Self.reservationArgumentText(reservationDate))
+        }
         return args
     }
 
     var storeCouponsKey: String? {
         guard let store = selectedStore else { return nil }
-        return "\(token.hashValue)|\(store.storeCode)|\(isDelivery ? 2 : 1)|\(isDelivery ? store.beCode : "")"
+        return "\(token.hashValue)|\(store.storeCode)|\(isDelivery ? 2 : 1)|\(isDelivery ? store.beCode : "")|\(reservationDate.map(Self.reservationArgumentText) ?? "")"
     }
 
     // 门店可用券只作左下角浮窗提醒：静默加载，失败不弹窗、不挡点餐
@@ -1325,9 +1455,16 @@ final class AppStore: ObservableObject {
         } else {
             // 时段和上次加载菜单时不一样了（到点刷新/后台回来/重进 App），清掉失效餐品
             updateCurrentMealPeriod()
-            if let current = currentMealPeriod {
-                let modeKey = "\(selectedStore?.storeCode ?? "")|\(isDelivery ? "delivery" : "pickup")"
-                let key = mealPeriodKey(current)
+            let modeKey = "\(selectedStore?.storeCode ?? "")|\(isDelivery ? "delivery" : "pickup")"
+            let key: String?
+            if let reservationDate {
+                key = "reservation|\(Self.reservationArgumentText(reservationDate))"
+            } else if let current = currentMealPeriod {
+                key = mealPeriodKey(current)
+            } else {
+                key = nil
+            }
+            if let key {
                 if let last = lastMenuPeriodKeys[modeKey], last != key {
                     await pruneCartForNewPeriod()
                 }
@@ -1674,7 +1811,8 @@ final class AppStore: ObservableObject {
     var cartFingerprint: String {
         let items = cartItems.map { "\($0.id)x\($0.quantity)" }.sorted().joined(separator: ",")
         return [selectedStore?.storeCode ?? "", isDelivery ? "delivery" : takeWayCode,
-                selectedAddress?.id ?? "", items].joined(separator: "|")
+                selectedAddress?.id ?? "",
+                reservationDate.map(Self.reservationArgumentText) ?? "", items].joined(separator: "|")
     }
 
     func createOrder() {
@@ -2880,6 +3018,7 @@ struct MenuView: View {
     @State private var detailMeal: Meal?
     @State private var detailRounds: [JSONValue]?
     @State private var showAddress = false
+    @State private var showReservation = false
     @State private var showSelected = false
     @State private var editingItem: CartItem?
     @State private var pricePulse = false
@@ -2928,48 +3067,71 @@ struct MenuView: View {
         GeometryReader { geo in
         let compact = geo.size.width < 390
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(store.selectedStore?.name ?? "未选餐厅")
-                        .font(.headline)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Button { if let onSwitch { onSwitch() } else { dismiss() } } label: {
-                        Image(systemName: "arrow.left.arrow.right")
-                            .font(.system(size: 11, weight: .semibold))
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text(store.selectedStore?.name ?? "未选餐厅")
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Button { if let onSwitch { onSwitch() } else { dismiss() } } label: {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                        .accessibilityLabel("切换餐厅")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-                    .accessibilityLabel("切换餐厅")
-                    Spacer(minLength: 0)
-                    if let period = store.currentMealPeriod {
-                        Label("\(period.name) · 至\(period.endText)", systemImage: period.icon)
-                            .font(.caption.bold())
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(Design.brandYellow, in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(1)
-                            .accessibilityLabel("当前时段 \(period.name)，到 \(period.endText)")
-                    } else if let next = store.nextMealPeriod {
-                        Label("\(next.name) \(next.start.formatted(date: .omitted, time: .shortened))开始",
-                              systemImage: next.icon)
-                            .font(.caption.bold())
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(Color.gray.opacity(0.12), in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(1)
+                    HStack(spacing: 8) {
+                        if let d = store.selectedStore?.distanceText, !d.isEmpty {
+                            Text(d).font(.caption).foregroundStyle(.orange)
+                                .lineLimit(1)
+                        }
+                        if let reservation = store.reservationDate {
+                            let window = store.reservationWindows().first {
+                                $0.start <= reservation && reservation <= $0.end
+                            }
+                            Label("\(window?.periodName ?? "预约") · \(AppStore.reservationDisplayText(reservation))",
+                                  systemImage: MealPeriod(name: window?.periodName ?? "",
+                                                          start: reservation, end: reservation).icon)
+                                .font(.caption.bold())
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Design.brandYellow, in: Capsule())
+                                .lineLimit(1)
+                        } else if let period = store.currentMealPeriod {
+                            Label("\(period.name) · 至\(period.endText)", systemImage: period.icon)
+                                .font(.caption.bold())
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Design.brandYellow, in: Capsule())
+                                .lineLimit(1)
+                                .accessibilityLabel("当前时段 \(period.name)，到 \(period.endText)")
+                        } else if let next = store.nextMealPeriod {
+                            Label("\(next.name) \(next.start.formatted(date: .omitted, time: .shortened))开始",
+                                  systemImage: next.icon)
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Color.gray.opacity(0.12), in: Capsule())
+                                .lineLimit(1)
+                        }
                     }
                 }
-                if let d = store.selectedStore?.distanceText, !d.isEmpty {
-                    Text(d).font(.caption).foregroundStyle(.orange)
+                Spacer(minLength: 0)
+                if store.selectedStore?.reservation == true || !store.reservationWindows().isEmpty {
+                    ReservationTagView(text: store.reservationDate == nil
+                                       ? "预约" : store.reservationText) {
+                        showReservation = true
+                    }
+                    .layoutPriority(1)
                 }
             }
             .padding(.horizontal)
-            .padding(.vertical, 8)
+            .padding(.top, 2)
+            .padding(.bottom, 8)
             Picker("就餐方式", selection: Binding(
                 get: { store.isDelivery },
                 set: { delivery in
@@ -3185,7 +3347,7 @@ struct MenuView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("已选餐品").font(.headline)
-                                Text("\(store.isDelivery ? "外卖" : "堂食") · \(store.selectedStore?.name ?? "")")
+                                Text("\(store.isDelivery ? "外卖" : "堂食") · \(store.selectedStore?.name ?? "")\(store.reservationDate == nil ? "" : " · 预约 \(store.reservationText)")")
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
@@ -3339,6 +3501,7 @@ struct MenuView: View {
                            editingItem: item)
         }
         .sheet(isPresented: $showAddress) { DeliveryAddressView() }
+        .sheet(isPresented: $showReservation) { ReservationView() }
         .task(id: store.priceChangeToken) {
             guard store.priceChangeToken > 0 else { return }
             withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.5)) {
@@ -4311,14 +4474,185 @@ struct MealDetailView: View {
     }
 }
 
+
+// 官方菜单页右上角的预约挂牌：灰色挂点和吊线、白牌、淡黄色圆
+struct ReservationTagView: View {
+    let text: String
+    let action: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            Circle()
+                .fill(Color.gray.opacity(0.55))
+                .frame(width: 7, height: 7)
+            Rectangle()
+                .fill(Color.gray.opacity(0.45))
+                .frame(width: 1, height: 8)
+            Button(action: action) {
+                ZStack(alignment: .leading) {
+                    Circle()
+                        .fill(Color.yellow.opacity(0.38))
+                        .frame(width: 30, height: 30)
+                        .offset(x: -7)
+                    Text(text)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .padding(.leading, 14)
+                }
+                .padding(.horizontal, 12)
+                .frame(minWidth: 76, minHeight: 44)
+                .background(Design.card)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.gray.opacity(0.18), lineWidth: 1))
+                .shadow(color: .black.opacity(0.06), radius: 4, y: 2)
+            }
+            .buttonStyle(PressScaleButtonStyle())
+            .accessibilityLabel(text == "预约" ? "预约" : "已预约 \\(text)，点这里修改")
+        }
+    }
+}
+
+struct ReservationView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
+    @State private var refreshing = false
+
+    private var groupedWindows: [(String, [ReservationWindow])] {
+        var groups: [(String, [ReservationWindow])] = []
+        for window in store.reservationWindows() where !window.slots.isEmpty {
+            if let i = groups.firstIndex(where: { $0.0 == window.dateText }) {
+                groups[i].1.append(window)
+            } else {
+                groups.append((window.dateText, [window]))
+            }
+        }
+        return groups
+    }
+
+    private func dateTitle(_ text: String) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        guard let date = f.date(from: text) else { return text }
+        if Calendar.current.isDateInToday(date) { return "今天" }
+        if Calendar.current.isDateInTomorrow(date) { return "明天" }
+        let out = DateFormatter()
+        out.locale = Locale(identifier: "zh_CN")
+        out.dateFormat = "M月d日 EEEE"
+        return out.string(from: date)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        store.setReservation(nil)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                Circle().fill(Color.yellow.opacity(0.35))
+                                    .frame(width: 32, height: 32)
+                                Image(systemName: "bolt.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("立即").foregroundStyle(.primary)
+                                Text(store.isDelivery ? "尽快送达" : "尽快取餐")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if store.reservationDate == nil {
+                                Image(systemName: "checkmark").foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
+                if groupedWindows.isEmpty {
+                    Section {
+                        HStack(spacing: 10) {
+                            if refreshing { ProgressView() }
+                            Text(refreshing ? "正在查可预约时间…"
+                                 : "这家餐厅暂时没拿到可预约时间，先立即下单吧")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                ForEach(groupedWindows, id: \.0) { dateText, windows in
+                    Section(dateTitle(dateText)) {
+                        ForEach(windows) { window in
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: MealPeriod(
+                                        name: window.periodName,
+                                        start: window.start, end: window.end).icon)
+                                        .foregroundStyle(.orange)
+                                    Text(window.periodName).font(.headline)
+                                    Text("\\(window.start.formatted(date: .omitted, time: .shortened))–\\(window.end.formatted(date: .omitted, time: .shortened))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)],
+                                          spacing: 8) {
+                                    ForEach(window.slots, id: \.self) { slot in
+                                        let selected = store.reservationDate == slot
+                                        Button {
+                                            store.setReservation(slot)
+                                            dismiss()
+                                        } label: {
+                                            Text(slot.formatted(date: .omitted, time: .shortened))
+                                                .font(.subheadline)
+                                                .monospacedDigit()
+                                                .foregroundStyle(selected ? .black : .primary)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .background(selected ? Design.brandYellow
+                                                            : Color.gray.opacity(0.1))
+                                                .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(PressScaleButtonStyle())
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+                Section {
+                    Text("选好后菜单会按预约时间刷新，当前时段才有的餐品会移出购物车；结算和下单也按这个时间。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle(store.isDelivery ? "预约送达" : "预约取餐")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                Button("关闭") { dismiss() }
+            }
+            .task {
+                guard store.reservationWindows().isEmpty else { return }
+                refreshing = true
+                await store.refreshSelectedStorePeriodOptions()
+                refreshing = false
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
 struct CartView: View {
     @EnvironmentObject var store: AppStore
     @State private var showAddress = false
+    @State private var showReservation = false
     @State private var editingItem: CartItem?
     // 结算页高度随菜品数量自适应：1件矮、2件中、3件高，上限屏幕85%，多了列表内滚动
     private var sheetHeight: CGFloat {
         let cap = UIScreen.main.bounds.height * 0.85
-        var h: CGFloat = 340 + CGFloat(store.cartItems.count) * 76
+        var h: CGFloat = 400 + CGFloat(store.cartItems.count) * 76
         if store.isDelivery { h += 70 }
         if store.payURL != nil { h += 110 }
         return min(h, cap)
@@ -4360,6 +4694,29 @@ struct CartView: View {
                 }
                 if store.cartItems.isEmpty {
                     Text("购物车是空的，去点餐页选餐品").foregroundStyle(.secondary)
+                }
+                Section(store.isDelivery ? "预约送达" : "预约取餐") {
+                    Button { showReservation = true } label: {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                Circle().fill(Color.yellow.opacity(0.35))
+                                    .frame(width: 30, height: 30)
+                                Image(systemName: "clock")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(store.reservationDate == nil ? "立即" : store.reservationText)
+                                    .foregroundStyle(.primary)
+                                Text(store.reservationDate == nil
+                                     ? "点这里改预约时间" : "菜单和下单都按这个时间")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if store.isDelivery {
                     Section("麦乐送") {
@@ -4422,6 +4779,7 @@ struct CartView: View {
             .presentationDetents([.height(sheetHeight), .fraction(0.85)])
             .presentationDragIndicator(.visible)
             .sheet(isPresented: $showAddress) { DeliveryAddressView() }
+            .sheet(isPresented: $showReservation) { ReservationView() }
             .sheet(item: $editingItem) { item in
                 MealDetailView(meal: store.meals.first(where: { $0.code == item.meal.code }) ?? item.meal,
                                initialRounds: store.mealRoundsCache[item.meal.code],
