@@ -172,7 +172,7 @@ struct LotteryView: View {
                 let r = try await drawOnce()
                 resultText = r.win ? "抽中了：\(r.text)" : r.text
                 load()
-                store.loadMine()
+                store.loadPoints()
             } catch {
                 errorText = error.localizedDescription
             }
@@ -202,7 +202,7 @@ struct LotteryView: View {
                 }
             }
             load()
-            store.loadMine()
+            store.loadPoints()
             if tenResults.isEmpty {
                 errorText = stopReason.isEmpty ? "十连抽失败" : stopReason
             } else {
