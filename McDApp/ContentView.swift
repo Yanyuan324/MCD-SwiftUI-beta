@@ -1676,11 +1676,7 @@ struct SearchMealsView: View {
                                     if let price = meal.price {
                                         Text(formatPrice(price))
                                             .font(.title3).fontWeight(.bold).foregroundStyle(.primary)
-                                    }
-                                    if let original = meal.originalPrice {
-                                        Text(formatPrice(original))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                            .strikethrough()
+                                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                     }
                                     Spacer()
                                     if store.plainQuantity(meal) > 0 {
@@ -1710,6 +1706,7 @@ struct SearchMealsView: View {
                                             } else {
                                                 Text(store.mealSpecCache[meal.code] == false ? "加入" : "选规格")
                                                     .font(.subheadline).fontWeight(.medium)
+                                                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                                     .foregroundStyle(.black)
                                                     .padding(.horizontal, 14).padding(.vertical, 6)
                                             }
@@ -1896,11 +1893,7 @@ struct MenuView: View {
                                     if let price = meal.price {
                                         Text(formatPrice(price))
                                             .font(.title3).fontWeight(.bold).foregroundStyle(.primary)
-                                    }
-                                    if let original = meal.originalPrice {
-                                        Text(formatPrice(original))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                            .strikethrough()
+                                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                     }
                                     Spacer()
                                     if store.plainQuantity(meal) > 0 {
@@ -1932,6 +1925,7 @@ struct MenuView: View {
                                             } else {
                                                 Text(store.mealSpecCache[meal.code] == false ? "加入" : "选规格")
                                                     .font(.subheadline).fontWeight(.medium)
+                                                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                                     .foregroundStyle(.black)
                                                     .padding(.horizontal, 14).padding(.vertical, 6)
                                             }
