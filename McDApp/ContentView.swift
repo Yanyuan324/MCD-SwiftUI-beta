@@ -1313,6 +1313,14 @@ struct MealDetailView: View {
 struct CartView: View {
     @EnvironmentObject var store: AppStore
     @State private var showAddress = false
+    // 结算页高度随菜品数量自适应：1件矮、2件中、3件高，上限屏幕85%，多了列表内滚动
+    private var sheetHeight: CGFloat {
+        let cap = UIScreen.main.bounds.height * 0.85
+        var h: CGFloat = 340 + CGFloat(store.cartItems.count) * 76
+        if store.isDelivery { h += 70 }
+        if store.payURL != nil { h += 110 }
+        return min(h, cap)
+    }
     var body: some View {
         NavigationStack {
             List {
@@ -1397,6 +1405,8 @@ struct CartView: View {
                 }
             }
             .navigationTitle("结算")
+            .presentationDetents([.height(sheetHeight), .fraction(0.85)])
+            .presentationDragIndicator(.visible)
             .sheet(isPresented: $showAddress) { DeliveryAddressView() }
             .sheet(item: $store.payRequest) { req in
                 PaySheetView(url: req.url)
