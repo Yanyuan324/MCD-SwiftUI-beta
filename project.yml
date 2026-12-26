@@ -17,8 +17,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yanyuan.mcd
-        MARKETING_VERSION: "1.1.5"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "1.1.6"
+        CURRENT_PROJECT_VERSION: "6"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -28,4 +28,4 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
         GENERATE_INFOPLIST_FILE: YES
 
-# v1.1.5
+# v1.1.6
