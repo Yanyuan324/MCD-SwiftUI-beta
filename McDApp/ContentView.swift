@@ -1749,6 +1749,9 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.set(nameImgCache, forKey: "mealImageNameCache")
         // 当前餐厅菜单没图的餐品，先借本地 exact 缓存/参考餐厅图库
         fillMissingMealImages()
+        // 再来一单的订单商品不带价格，菜单到了就把购物车价格对回当前菜单，
+        // 不用再进规格详情保存一次才有价格
+        if !parsed.isEmpty { reconcileCartPricesWithMenu() }
         refreshReferenceMealImagesIfNeeded(force: meals.contains { $0.image.isEmpty })
         prefetchExactMealImages(meals.filter { $0.image.isEmpty }.map { (code: $0.code, name: $0.name) })
         var catImgs: [String: String] = [:]
@@ -1820,6 +1823,65 @@ final class AppStore: ObservableObject {
         }
         categoryImages = catImgs
         mealImageCacheVersion += 1
+    }
+
+    // 购物车餐品价格对回当前菜单：历史订单商品只有编码/名称/数量、没有价格字段，
+    // 再来一单加进购物车时 price 是 nil；菜单加载完按编码补上当前餐厅价格/图/分类，
+    // 数量、规格、特制、绑券都保留。虚拟券商品不在菜单里，不动它。
+    func reconcileCartPricesWithMenu() {
+        guard !meals.isEmpty, !cartItems.isEmpty else { return }
+        var changed = false
+        let updated = cartItems.map { item -> CartItem in
+            guard item.meal.category != "优惠券",
+                  let menuMeal = meals.first(where: { $0.code == item.meal.code }),
+                  let price = menuMeal.price else { return item }
+            if item.meal.price == price, !item.meal.image.isEmpty,
+               item.meal.category == menuMeal.category { return item }
+            changed = true
+            let meal = Meal(id: item.meal.id, code: item.meal.code, name: menuMeal.name,
+                            price: price,
+                            image: menuMeal.image.isEmpty ? item.meal.image : menuMeal.image,
+                            category: menuMeal.category, tags: menuMeal.tags,
+                            originalPrice: menuMeal.originalPrice)
+            return CartItem(id: item.id, meal: meal, quantity: item.quantity,
+                            roundList: item.roundList, modification: item.modification,
+                            specText: item.specText, extraPrice: item.extraPrice,
+                            coupons: item.boundCoupons)
+        }
+        if changed { cartItems = updated }
+    }
+
+    // 算价成功后，用 productList 的 originalSubtotal 回填购物车里缺失的单价：
+    // 菜单里找不到（隐藏/下架边缘）但服务端能算价的餐品，也不用一直卡在价格待确认。
+    func applyQuoteProductPrices(_ data: JSONValue) {
+        guard cartItems.contains(where: { $0.meal.price == nil && $0.meal.category != "优惠券" })
+        else { return }
+        var totals: [String: (fen: Double, quantity: Int)] = [:]
+        for entry in data.dict["productList"]?.list ?? [] {
+            let code = entry.str(["productCode", "code"])
+            let quantity = max(1, Int(entry.field(["quantity", "count"])?.number ?? 1))
+            guard !code.isEmpty,
+                  let fen = entry.field(["originalSubtotal"])?.number, fen >= 0 else { continue }
+            let old = totals[code] ?? (fen: 0, quantity: 0)
+            totals[code] = (fen: old.fen + fen, quantity: old.quantity + quantity)
+        }
+        guard !totals.isEmpty else { return }
+        var changed = false
+        let updated = cartItems.map { item -> CartItem in
+            guard item.meal.price == nil, item.meal.category != "优惠券",
+                  let total = totals[item.meal.code], total.quantity > 0 else { return item }
+            changed = true
+            // originalSubtotal 是含规格差价的整行原价，扣掉已记录的差价才是基础单价
+            let unit = max(0, total.fen / 100 / Double(total.quantity) - item.extraPrice)
+            let meal = Meal(id: item.meal.id, code: item.meal.code, name: item.meal.name,
+                            price: unit, image: item.meal.image, category: item.meal.category,
+                            tags: item.meal.tags, originalPrice: item.meal.originalPrice)
+            return CartItem(id: item.id, meal: meal, quantity: item.quantity,
+                            roundList: item.roundList, modification: item.modification,
+                            specText: item.specText, extraPrice: item.extraPrice,
+                            coupons: item.boundCoupons)
+        }
+        if changed { cartItems = updated }
     }
 
     // 参考餐厅图库：拉商品最齐全餐厅的当前菜单 + 明天早餐/午餐/下午茶/夜市/宵夜菜单，
@@ -2696,7 +2758,8 @@ final class AppStore: ObservableObject {
     func scheduleCartQuoteRefresh() {
         cartQuoteTask?.cancel()
         cartQuoteTask = nil
-        guard selectedStore != nil, !cartItems.isEmpty, !cartHasMissingPrice,
+        // 缺失本地价格也要算价：算价成功会回填单价，挡在这里就永远价格待确认
+        guard selectedStore != nil, !cartItems.isEmpty,
               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             if cartItems.isEmpty { cartQuote = nil }
             return
@@ -2738,6 +2801,7 @@ final class AppStore: ObservableObject {
             guard let payable = fen(["price"]) else {
                 return QuoteAttempt(quote: nil, message: "算价完成，但没解析出金额")
             }
+            if key == cartQuoteKey { applyQuoteProductPrices(data) }
             let enjoyed = data.dict["enjoyed"] ?? .null
             let enjoyedName = enjoyed.str(["promotionName", "name", "title"])
             let enjoyedDiscount = enjoyed.field(["realDiscount"])?.number ?? 0
@@ -2764,7 +2828,7 @@ final class AppStore: ObservableObject {
     func refreshCartQuote() async -> Set<String> {
         cartQuoteTask?.cancel()
         cartQuoteTask = nil
-        guard selectedStore != nil, !cartItems.isEmpty, !cartHasMissingPrice,
+        guard selectedStore != nil, !cartItems.isEmpty,
               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             if cartItems.isEmpty { cartQuote = nil }
             return []
@@ -2913,10 +2977,7 @@ final class AppStore: ObservableObject {
     }
 
     func createOrder() {
-        if cartHasMissingPrice {
-            errorText = "购物车里有餐品没拿到价格，刷新菜单或删掉它再下单"
-            return
-        }
+        // 价格缺失先别拦：下面会先真实算价回填单价，仍缺失才在算价后报错
         if creatingOrder {
             errorText = "正在创建订单，请勿重复点击"
             return
@@ -2930,6 +2991,10 @@ final class AppStore: ObservableObject {
             defer { self.creatingOrder = false }
             // 下单前真实算价校验券绑定：用不了的券先解绑，算价都过不了就不创建订单
             await self.refreshCartQuote()
+            if self.cartHasMissingPrice {
+                self.errorText = "购物车里有餐品没拿到价格，刷新菜单或删掉它再下单"
+                return
+            }
             guard let quote = self.freshCartQuote else {
                 self.priceText = "算价没通过，先检查餐厅/网络或购物车餐品再下单"
                 return
