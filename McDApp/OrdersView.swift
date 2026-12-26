@@ -31,6 +31,53 @@ func yuanText(_ v: Double?) -> String {
     return String(format: "¥%.1f", yuan)
 }
 
+
+func normalizeImageURL(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty { return "" }
+    if s.hasPrefix("//") { s = "https:" + s }
+    else if s.hasPrefix("http://") { s = "https://" + String(s.dropFirst(7)) }
+    else if s.hasPrefix("/") { s = "https://menu-img.mcd.cn" + s }
+    else if !s.hasPrefix("http") && (s.contains("/") || s.hasSuffix(".png") || s.hasSuffix(".jpg") || s.hasSuffix(".jpeg") || s.hasSuffix(".webp")) {
+        s = "https://menu-img.mcd.cn/" + s
+    }
+    return s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+}
+
+func findImageURL(_ value: JSONValue, depth: Int = 0) -> String {
+    guard depth < 4 else { return "" }
+    switch value {
+    case .object(let d):
+        for (k, v) in d {
+            let key = k.lowercased()
+            if key.contains("image") || key.contains("pic") || key.contains("img") || key.contains("photo") || key.contains("thumbnail") {
+                if case .string(let s) = v, !s.isEmpty { return normalizeImageURL(s) }
+                let nested = findImageURL(v, depth: depth + 1)
+                if !nested.isEmpty { return nested }
+            }
+        }
+        for v in d.values {
+            let nested = findImageURL(v, depth: depth + 1)
+            if !nested.isEmpty { return nested }
+        }
+        return ""
+    case .array(let a):
+        for v in a {
+            let nested = findImageURL(v, depth: depth + 1)
+            if !nested.isEmpty { return nested }
+        }
+        return ""
+    default:
+        return ""
+    }
+}
+
+func cachedMealImage(code: String) -> String {
+    guard !code.isEmpty else { return "" }
+    let cache = UserDefaults.standard.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
+    return cache[code] ?? ""
+}
+
 func parseOrderProducts(_ d: JSONValue) -> [OrderProduct] {
     let list = d.dict["orderProductList"]?.list
         ?? d.dict["productList"]?.list
@@ -53,7 +100,11 @@ func parseOrderProducts(_ d: JSONValue) -> [OrderProduct] {
             code: item.str(["productCode", "code", "mealCode"]),
             quantity: Int(item.field(["quantity", "count", "num"])?.number ?? 1),
             price: item.field(["realPrice", "currentPrice", "salePrice", "productPrice", "price", "amount"])?.number,
-            image: item.str(["image", "imageUrl", "picUrl", "pictureUrl", "productImage", "imgUrl"]),
+            image: {
+                let direct = findImageURL(item)
+                if !direct.isEmpty { return direct }
+                return cachedMealImage(code: item.str(["productCode", "code", "mealCode"]))
+            }(),
             comboLines: lines
         )
     }
@@ -97,7 +148,7 @@ struct ProductImageView: View {
     let image: String
     var size: CGFloat = 64
     var body: some View {
-        if let url = URL(string: image), image.hasPrefix("http") {
+        if let url = URL(string: normalizeImageURL(image)), normalizeImageURL(image).hasPrefix("http") {
             AsyncImage(url: url) { img in img.resizable().scaledToFill() }
                 placeholder: { Color.gray.opacity(0.12) }
                 .frame(width: size, height: size)
@@ -114,7 +165,6 @@ struct ProductImageView: View {
 struct OrdersView: View {
     @EnvironmentObject var store: AppStore
     @State private var tab = 0
-    @State private var showInvoiceTip = false
 
     var orders: [OrderInfo] { store.orders.map(parseOrder) }
 
@@ -165,11 +215,6 @@ struct OrdersView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button("刷新") { store.loadMine() }
-        }
-        .alert("开发票", isPresented: $showInvoiceTip) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text("接口不支持开发票，请去麦当劳官方 App 我的订单里开。")
         }
         .task { if store.orders.isEmpty { store.loadMine() } }
     }
@@ -222,9 +267,6 @@ struct OrdersView: View {
             Divider()
             HStack {
                 Spacer()
-                Button("开发票") { showInvoiceTip = true }
-                    .buttonStyle(.bordered)
-                    .clipShape(Capsule())
                 Button("再来一单") { store.reorder(order) }
                     .buttonStyle(.borderedProminent)
                     .tint(.yellow)
@@ -244,7 +286,6 @@ struct OrderDetailView: View {
     let order: OrderInfo
     @State private var detail: JSONValue?
     @State private var loading = false
-    @State private var showInvoiceTip = false
 
     var d: JSONValue {
         if let detail { return detail.dict["data"] ?? detail }
@@ -380,9 +421,6 @@ struct OrderDetailView: View {
         .safeAreaInset(edge: .bottom) {
             HStack {
                 Spacer()
-                Button("开发票") { showInvoiceTip = true }
-                    .buttonStyle(.bordered)
-                    .clipShape(Capsule())
                 Button("再来一单") { store.reorder(order) }
                     .buttonStyle(.borderedProminent)
                     .tint(.yellow)
@@ -392,11 +430,6 @@ struct OrderDetailView: View {
             .padding(.horizontal)
             .padding(.vertical, 10)
             .background(.bar)
-        }
-        .alert("开发票", isPresented: $showInvoiceTip) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text("接口不支持开发票，请去麦当劳官方 App 我的订单里开。")
         }
         .task {
             guard !order.orderId.isEmpty, detail == nil else { return }
