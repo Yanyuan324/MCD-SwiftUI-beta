@@ -253,7 +253,7 @@ extension McdNativePayClient {
         }
         return McdCloudOrderPage(
             orders: orders,
-            hasNext: (data["hasNext"] as? Bool) ?? false,
+            hasNext: cloudBool(data["hasNext"]) ?? false,
             nextCursor: cloudText(data["nextCursor"]) ?? ""
         )
     }
@@ -262,9 +262,11 @@ extension McdNativePayClient {
         guard let list = value as? [Any] else {
             throw McdNativePayError.orderSchemaChanged
         }
+        var seenAddresses = Set<String>()
         return list.compactMap { raw in
             guard let item = raw as? [String: Any],
-                  let id = cloudText(item["id"]), !id.isEmpty else { return nil }
+                  let id = cloudText(item["id"]), !id.isEmpty,
+                  seenAddresses.insert(id).inserted else { return nil }
             return McdCloudAddress(
                 id: id,
                 name: cloudText(item["fullName"]) ?? "",
@@ -285,14 +287,16 @@ extension McdNativePayClient {
               let list = data["badgeInfoList"] as? [Any] else {
             throw McdNativePayError.orderSchemaChanged
         }
+        var seenBadges = Set<String>()
         let badges = list.compactMap { raw -> McdCloudBadge? in
             guard let item = raw as? [String: Any],
-                  let code = cloudText(item["badgeCode"]), !code.isEmpty else { return nil }
+                  let code = cloudText(item["badgeCode"]), !code.isEmpty,
+                  seenBadges.insert(code).inserted else { return nil }
             return McdCloudBadge(
                 code: code,
                 name: cloudText(item["badgeName"]) ?? "",
                 imageURL: cloudText(item["picUrl"]) ?? "",
-                unlocked: (item["unlocked"] as? Bool) ?? false,
+                unlocked: cloudBool(item["unlocked"]) ?? false,
                 subtitle: cloudText(item["subTitle"]) ?? "",
                 typeCode: cloudText(item["badgeTypeCode"]) ?? ""
             )
@@ -305,10 +309,12 @@ extension McdNativePayClient {
     }
 
     static func parseCloudCoupons(_ value: Any) throws -> [McdCloudCoupon] {
-        guard let data = value as? [String: Any],
-              let group = data["productCouponType"] as? [String: Any],
-              let groups = group["coupons"] as? [Any] else {
+        guard let data = value as? [String: Any] else {
             throw McdNativePayError.orderSchemaChanged
+        }
+        guard let group = data["productCouponType"] as? [String: Any],
+              let groups = group["coupons"] as? [Any] else {
+            return []
         }
         var seen = Set<String>()
         var coupons: [McdCloudCoupon] = []
@@ -327,7 +333,7 @@ extension McdNativePayClient {
                     id: id,
                     code: cloudText(item["code"]) ?? "",
                     title: cloudText(item["title"]) ?? "",
-                    imageURL: cloudText(item["image"]) ?? "",
+                    imageURL: cloudText(item["image"]) ?? cloudText(item["bigImage"]) ?? "",
                     discountDesc: discount.flatMap { cloudText($0["discountDesc"]) } ?? "",
                     datetimeText: cloudText(item["datetimeText"]) ?? "",
                     enable: cloudInt(item["enable"]) ?? 0,
@@ -348,18 +354,21 @@ extension McdNativePayClient {
             throw McdNativePayError.orderSchemaChanged
         }
         var stores: [McdCloudFavoriteStore] = []
+        var seenStores = Set<String>()
         for rawTab in tabs {
             guard let tab = rawTab as? [String: Any],
                   let list = tab["list"] as? [Any] else { continue }
             for raw in list {
                 guard let item = raw as? [String: Any],
                       let code = cloudText(item["storeCode"]), !code.isEmpty else { continue }
+                let beType = cloudInt(item["beType"]) ?? cloudInt(tab["beType"]) ?? 1
+                guard seenStores.insert("\(code)-\(beType)").inserted else { continue }
                 stores.append(McdCloudFavoriteStore(
                     storeCode: code,
                     name: cloudText(item["name"]) ?? "",
                     address: cloudText(item["address"]) ?? "",
                     beCode: cloudText(item["beCode"]) ?? "",
-                    beType: cloudInt(item["beType"]) ?? cloudInt(tab["beType"]) ?? 1,
+                    beType: beType,
                     imageURL: cloudText(item["mainPic"]) ?? "",
                     distanceText: cloudText(item["distance"]) ?? ""
                 ))
@@ -387,8 +396,8 @@ extension McdNativePayClient {
                     priceCents: price.flatMap { cloudInt($0["eatInPrice"]) },
                     separatePriceCents: price.flatMap { cloudInt($0["separatePrice"]) },
                     memo: cloudText(product["memo"]) ?? "",
-                    sellout: (product["sellout"] as? Bool) ?? false,
-                    needDetail: (product["needDetail"] as? Bool) ?? false
+                    sellout: cloudBool(product["sellout"]) ?? false,
+                    needDetail: cloudBool(product["needDetail"]) ?? false
                 )
             }
             if !products.isEmpty {
@@ -429,5 +438,18 @@ private func cloudInt(_ value: Any?) -> Int? {
 private func cloudDouble(_ value: Any?) -> Double? {
     if let number = value as? NSNumber { return number.doubleValue }
     if let string = value as? String { return Double(string) }
+    return nil
+}
+
+private func cloudBool(_ value: Any?) -> Bool? {
+    if let bool = value as? Bool { return bool }
+    if let number = value as? NSNumber { return number.boolValue }
+    if let string = value as? String {
+        switch string.lowercased() {
+        case "true", "1", "yes": return true
+        case "false", "0", "no": return false
+        default: return nil
+        }
+    }
     return nil
 }
