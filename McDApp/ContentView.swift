@@ -6776,7 +6776,7 @@ struct CoinStackIcon: View {
 struct MineView: View {
     @EnvironmentObject var store: AppStore
     @ObservedObject var wallet = McdNativeWalletBridge.shared
-    @AppStorage(LoginMode.profileKey) private var cloudProfileEnabled = true
+    @AppStorage(LoginMode.profileKey) private var cloudProfileEnabled = false
     @AppStorage("customNickname") private var nickname = "麦当当用户"
     @AppStorage("customAvatar") private var avatarData = Data()
     @State private var photoItem: PhotosPickerItem?
