@@ -448,6 +448,19 @@ final class AppStore: ObservableObject {
             imgCache[m.code] = normalizeImageURL(m.image)
             nameImgCache[m.name] = normalizeImageURL(m.image)
         }
+        let detailMap = (r.dict["data"] ?? r).dict["meals"]?.dict ?? [:]
+        for (code, d) in detailMap {
+            var img = normalizeImageURL(d.str(["image", "imageUrl", "imageURL", "productImage",
+                                               "pic", "picUrl", "picture", "pictureUrl",
+                                               "img", "imgUrl", "photo", "thumbnail", "icon", "cover"]))
+            if img.isEmpty { img = findImageURL(d) }
+            guard !img.isEmpty else { continue }
+            if imgCache[code] == nil { imgCache[code] = img }
+            let n = d.str(["name", "productName", "mealName", "title"])
+            if !n.isEmpty && nameImgCache[n] == nil { nameImgCache[n] = img }
+            let innerCode = d.str(["code", "productCode", "mealCode", "itemCode"])
+            if !innerCode.isEmpty && imgCache[innerCode] == nil { imgCache[innerCode] = img }
+        }
         UserDefaults.standard.set(imgCache, forKey: "mealImageCache")
         UserDefaults.standard.set(nameImgCache, forKey: "mealImageNameCache")
         var catImgs: [String: String] = [:]
@@ -647,8 +660,12 @@ final class AppStore: ObservableObject {
             let original = d.field(["originalPrice", "originPrice", "marketPrice", "listPrice"])?.number
             var tags = extraTags
             for t in tagsOf(d) where !tags.contains(t) { tags.append(t) }
+            var img = d.str(["image", "imageUrl", "imageURL", "productImage", "productImageUrl",
+                             "mealImage", "mainImage", "pic", "picUrl", "picture", "pictureUrl",
+                             "img", "imgUrl", "photo", "thumbnail", "icon", "cover"])
+            if normalizeImageURL(img).isEmpty { img = findImageURL(d) }
             out.append(Meal(id: code, code: code, name: name, price: price ?? original,
-                            image: d.str(["image", "imageUrl", "picUrl", "pictureUrl"]), category: category,
+                            image: img, category: category,
                             tags: Array(tags.prefix(3)),
                             originalPrice: (original != nil && price != nil && original! > price!) ? original : nil))
         }
@@ -2467,9 +2484,27 @@ struct MealDetailView: View {
                 guard candidate.count >= 2, target.count >= 2 else { return nil }
                 if candidate == target { return 1000 + target.count }
                 if candidate.contains(target) || target.contains(candidate) {
-                    return min(candidate.count, target.count)
+                    return 100 + min(candidate.count, target.count)
                 }
-                return nil
+                let a = Array(candidate), b = Array(target)
+                var best = 0
+                var shared = ""
+                for i in a.indices {
+                    for j in b.indices where a[i] == b[j] {
+                        var len = 0
+                        while i + len < a.count && j + len < b.count && a[i + len] == b[j + len] {
+                            len += 1
+                        }
+                        if len > best {
+                            best = len
+                            shared = String(b[j..<(j + len)])
+                        }
+                    }
+                }
+                guard best >= 2, best * 2 >= min(a.count, b.count) else { return nil }
+                let generic: Set<Character> = ["派", "堡", "鸡", "杯", "套", "餐", "饮", "料", "食", "品"]
+                if shared.allSatisfy({ generic.contains($0) }) { return nil }
+                return best
             }
             let target = normalized(name)
             if target.count >= 2 {
