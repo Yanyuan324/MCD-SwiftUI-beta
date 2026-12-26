@@ -108,6 +108,7 @@ final class AppStore: ObservableObject {
     @Published var coupons: [JSONValue] = []
     @Published var account: JSONValue?
     @Published var orders: [JSONValue] = []
+    @Published var mallOrders: [JSONValue] = []
     @Published var selectedTab = 0
     @Published var isDelivery = false
     @Published var creatingOrder = false
@@ -637,7 +638,35 @@ final class AppStore: ObservableObject {
             self.account = try await self.client.callTool(token: self.token, name: "query-my-account", arguments: [:])
             let o = try await self.client.callTool(token: self.token, name: "order-list", arguments: [:])
             self.orders = findArrays(o).max(by: { $0.count < $1.count }) ?? []
+            await self.loadMallOrders()
         }
+    }
+
+
+    func loadMallOrders() async {
+        var all: [JSONValue] = []
+        var seen = Set<String>()
+        var lastId = ""
+        for _ in 0..<5 {
+            var args: [String: JSONValue] = ["size": .number(10)]
+            if !lastId.isEmpty { args["lastId"] = .string(lastId) }
+            guard let r = try? await client.callTool(token: token, name: "mall-order-list", arguments: args) else { break }
+            let items = extractMallOrderItems(r)
+            if items.isEmpty { break }
+            var added = 0
+            for item in items {
+                let oid = parseMallOrder(item).orderId
+                if !oid.isEmpty && seen.contains(oid) { continue }
+                if !oid.isEmpty { seen.insert(oid) }
+                all.append(item)
+                added += 1
+            }
+            if items.count < 10 || added == 0 { break }
+            let next = parseMallOrder(items[items.count - 1]).orderId
+            if next.isEmpty || next == lastId { break }
+            lastId = next
+        }
+        if !all.isEmpty || mallOrders.isEmpty { mallOrders = all }
     }
 
     static func summarize(_ v: JSONValue) -> String {
