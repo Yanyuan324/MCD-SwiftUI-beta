@@ -1125,6 +1125,93 @@ final class AppStore: ObservableObject {
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.scenePhase) var scenePhase
+    @AppStorage("autoCheckUpdate") private var autoCheckUpdate = true
+    @AppStorage("skippedUpdateVersion") private var skippedUpdateVersion = ""
+    @AppStorage("defaultSigner") private var defaultSigner = ""
+    @State private var didAutoCheckUpdate = false
+    @State private var updateVersion = ""
+    @State private var updateChangelog = ""
+    @State private var updateIPA = ""
+    @State private var showUpdatePrompt = false
+    @State private var showUpdateSignerChoice = false
+    @State private var updateShareURL: URL?
+
+    var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5"
+    }
+    func isNewer(_ latest: String, than current: String) -> Bool {
+        let a = latest.split(separator: ".").map { Int($0) ?? 0 }
+        let b = current.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0
+            let y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+    func checkUpdateOnLaunch() {
+        guard autoCheckUpdate, !didAutoCheckUpdate,
+              !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        didAutoCheckUpdate = true
+        Task {
+            do {
+                let url = URL(string: "https://raw.githubusercontent.com/Yanyuan324/MCD-SwiftUI-beta/main/version.json")!
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                let (data, _) = try await URLSession.shared.data(for: req)
+                let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let latest = obj?["version"] as? String ?? ""
+                guard isNewer(latest, than: currentVersion), latest != skippedUpdateVersion else { return }
+                updateVersion = latest
+                updateChangelog = obj?["changelog"] as? String ?? ""
+                updateIPA = obj?["ipa"] as? String ?? ""
+                showUpdatePrompt = true
+            } catch {}
+        }
+    }
+    func downloadUpdate() {
+        let signers: [(id: String, name: String, scheme: String)] = [
+            ("lcsign", "LCsign", "loadcontroller"),
+            ("altstore", "AltStore", "altstore"),
+            ("sidestore", "SideStore", "sidestore")
+        ]
+        let installed = signers.filter { signer in
+            URL(string: "\(signer.scheme)://").map { UIApplication.shared.canOpenURL($0) } ?? false
+        }
+        if let def = installed.first(where: { $0.id == defaultSigner }) {
+            openUpdateSigner(def.id)
+        } else if installed.count == 1 {
+            openUpdateSigner(installed[0].id)
+        } else if !installed.isEmpty {
+            showUpdateSignerChoice = true
+        } else {
+            Task { await downloadUpdateAndShare() }
+        }
+    }
+    func openUpdateSigner(_ id: String) {
+        defaultSigner = id
+        let enc = updateIPA.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? updateIPA
+        let text: String
+        switch id {
+        case "lcsign": text = "loadcontroller://import?url=\(enc)&name=McDApp-unsigned.ipa"
+        case "altstore": text = "altstore://install?url=\(enc)"
+        default: text = "sidestore://install?url=\(enc)"
+        }
+        guard let url = URL(string: text) else { return }
+        UIApplication.shared.open(url) { ok in
+            if !ok { Task { await downloadUpdateAndShare() } }
+        }
+    }
+    func downloadUpdateAndShare() async {
+        guard let remote = URL(string: updateIPA) else { return }
+        do {
+            let (tmp, _) = try await URLSession.shared.download(from: remote)
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("McDApp-\(updateVersion).ipa")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tmp, to: dest)
+            updateShareURL = dest
+        } catch {}
+    }
     var body: some View {
         TabView(selection: $store.selectedTab) {
             OrderView()
@@ -1137,8 +1224,8 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.refreshAfterPayReturnIfNeeded() }
         }
-        .onAppear { store.autoClaimCouponsIfEnabled() }
-        .onChange(of: store.token) { _, _ in store.autoClaimCouponsIfEnabled() }
+        .onAppear { store.autoClaimCouponsIfEnabled(); checkUpdateOnLaunch() }
+        .onChange(of: store.token) { _, _ in store.autoClaimCouponsIfEnabled(); checkUpdateOnLaunch() }
         .overlay(alignment: .bottomTrailing) {
             if let text = store.autoClaimText {
                 Text(text)
@@ -1177,6 +1264,32 @@ struct ContentView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(store.errorText ?? "")
+        }
+        .alert("发现新版 \(updateVersion)", isPresented: $showUpdatePrompt) {
+            Button("下载") { downloadUpdate() }
+            Button("暂不更新", role: .cancel) { skippedUpdateVersion = updateVersion }
+        } message: {
+            Text(updateChangelog.isEmpty ? "有新版本可以更新" : updateChangelog)
+        }
+        .confirmationDialog("选个签名软件打开新版", isPresented: $showUpdateSignerChoice, titleVisibility: .visible) {
+            if URL(string: "loadcontroller://").map({ UIApplication.shared.canOpenURL($0) }) ?? false {
+                Button("LCsign") { openUpdateSigner("lcsign") }
+            }
+            if URL(string: "altstore://").map({ UIApplication.shared.canOpenURL($0) }) ?? false {
+                Button("AltStore") { openUpdateSigner("altstore") }
+            }
+            if URL(string: "sidestore://").map({ UIApplication.shared.canOpenURL($0) }) ?? false {
+                Button("SideStore") { openUpdateSigner("sidestore") }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(item: Binding(
+            get: { updateShareURL.map { ShareItem(url: $0) } },
+            set: { updateShareURL = $0?.url }
+        ), onDismiss: {
+            if let u = updateShareURL { try? FileManager.default.removeItem(at: u); updateShareURL = nil }
+        }) { item in
+            ShareSheet(url: item.url) { _ in }
         }
     }
 }
@@ -2815,6 +2928,7 @@ struct SettingsView: View {
     @AppStorage("couponBigCard") private var couponBigCard = true
     @AppStorage("autoClaimCoupons") private var autoClaimCoupons = true
     @AppStorage("autoClaimTip") private var autoClaimTip = true
+    @AppStorage("autoCheckUpdate") private var autoCheckUpdate = true
     @State private var claimingCoupons = false
     @State private var claimResultText: String?
     @State private var qqHint: String?
@@ -3004,6 +3118,7 @@ struct SettingsView: View {
                     }
                 }
                 Section("版本") {
+                    Toggle("打开 App 自动检查更新", isOn: $autoCheckUpdate)
                     Text("当前版本 \(currentVersion)")
                     Button(checking ? "检查中…" : "检查更新") { checkUpdate() }
                         .disabled(checking)
