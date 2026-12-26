@@ -22,6 +22,7 @@ struct OrderInfo {
     let products: [OrderProduct]
     var totalCount: Int { products.reduce(0) { $0 + $1.quantity } }
     var tagText: String { isDelivery ? "麦乐送" : "到店取餐" }
+    var isPendingPay: Bool { status.contains("待支付") || status.contains("未支付") || status.contains("待付款") }
 }
 
 func yuanText(_ v: Double?) -> String {
@@ -216,6 +217,7 @@ struct OrdersView: View {
         .toolbar {
             Button("刷新") { store.loadMine() }
         }
+        .sheet(item: $store.payRequest) { req in PaySheetView(url: req.url) }
         .task { if store.orders.isEmpty { store.loadMine() } }
     }
 
@@ -267,6 +269,13 @@ struct OrdersView: View {
             Divider()
             HStack {
                 Spacer()
+                if order.isPendingPay {
+                    Button("去支付") { store.openPay(orderId: order.orderId, detail: nil) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.yellow)
+                        .foregroundStyle(.black)
+                        .clipShape(Capsule())
+                }
                 Button("再来一单") { store.reorder(order) }
                     .buttonStyle(.borderedProminent)
                     .tint(.yellow)
@@ -286,6 +295,8 @@ struct OrderDetailView: View {
     let order: OrderInfo
     @State private var detail: JSONValue?
     @State private var loading = false
+    @State private var showCancelConfirm = false
+    @Environment(\.dismiss) var dismiss
 
     var d: JSONValue {
         if let detail { return detail.dict["data"] ?? detail }
@@ -421,15 +432,35 @@ struct OrderDetailView: View {
         .safeAreaInset(edge: .bottom) {
             HStack {
                 Spacer()
-                Button("再来一单") { store.reorder(order) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.yellow)
-                    .foregroundStyle(.black)
-                    .clipShape(Capsule())
+                if order.isPendingPay || status.contains("待支付") || status.contains("未支付") {
+                    Button("取消订单") { showCancelConfirm = true }
+                        .buttonStyle(.bordered)
+                        .clipShape(Capsule())
+                    Button("去支付") { store.openPay(orderId: order.orderId, detail: detail) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.yellow)
+                        .foregroundStyle(.black)
+                        .clipShape(Capsule())
+                } else {
+                    Button("再来一单") { store.reorder(order) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.yellow)
+                        .foregroundStyle(.black)
+                        .clipShape(Capsule())
+                }
             }
             .padding(.horizontal)
             .padding(.vertical, 10)
             .background(.bar)
+        }
+        .sheet(item: $store.payRequest) { req in PaySheetView(url: req.url) }
+        .confirmationDialog("取消这个订单？", isPresented: $showCancelConfirm, titleVisibility: .visible) {
+            Button("取消订单", role: .destructive) {
+                Task {
+                    if await store.cancelOrder(orderId: order.orderId) { dismiss() }
+                }
+            }
+            Button("再想想", role: .cancel) {}
         }
         .task {
             guard !order.orderId.isEmpty, detail == nil else { return }
