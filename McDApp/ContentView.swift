@@ -3245,11 +3245,28 @@ struct StoreCouponFloatingView: View {
     }
 }
 
+// 菜单右侧连续滚动时，用餐品卡片在列表里的位置反推当前分类，同步左侧高亮
+struct MenuCardPosition: Equatable {
+    let category: String
+    let minY: CGFloat
+    let maxY: CGFloat
+}
+
+struct MenuCardPositionKey: PreferenceKey {
+    static var defaultValue: [MenuCardPosition] = []
+    static func reduce(value: inout [MenuCardPosition], nextValue: () -> [MenuCardPosition]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 struct MenuView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     var onSwitch: (() -> Void)? = nil
     @State private var selectedCategory: String?
+    // 点左侧分类定位右侧时记下目标，定位途中不让滑动反推的高亮来回跳
+    @State private var programmaticTarget: String?
+    @State private var programmaticToken = UUID()
     @State private var showCart = false
     @State private var detailMeal: Meal?
     @State private var detailRounds: [JSONValue]?
@@ -3298,6 +3315,30 @@ struct MenuView: View {
         return seen
     }
     var currentCategory: String { selectedCategory ?? categories.first ?? "" }
+
+    // 换餐厅、切堂食/外卖、换预约或跨时段后菜单是另一份，右侧回到顶部、左侧回到第一个分类
+    var menuScrollKey: String {
+        [store.selectedStore?.storeCode ?? "",
+         store.isDelivery ? "delivery" : "pickup",
+         store.reservationDate.map { String($0.timeIntervalSince1970) } ?? "",
+         store.reservationDate == nil ? (store.currentMealPeriod?.name ?? "") : ""]
+            .joined(separator: "|")
+    }
+
+    func jumpToCategory(_ cat: String, proxy: ScrollViewProxy) {
+        let token = UUID()
+        programmaticToken = token
+        programmaticTarget = cat
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.3)) {
+            selectedCategory = cat
+            proxy.scrollTo("menu-\(cat)", anchor: .top)
+        }
+        // 目标分类太短滑不到顶时反推不到它，超时解除锁定，之后手动滑动照常同步
+        Task {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            if programmaticToken == token { programmaticTarget = nil }
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -3416,14 +3457,14 @@ struct MenuView: View {
                 .padding(.vertical, 8)
                 .background(Color.orange.opacity(0.12))
             }
+        ScrollViewReader { menuProxy in
         HStack(spacing: 0) {
+            ScrollViewReader { categoryProxy in
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(categories, id: \.self) { cat in
                         Button {
-                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-                                selectedCategory = cat
-                            }
+                            jumpToCategory(cat, proxy: menuProxy)
                         } label: {
                             VStack(spacing: 6) {
                                 if let img = store.categoryImages[cat], !img.isEmpty {
@@ -3448,18 +3489,26 @@ struct MenuView: View {
                             }
                             .foregroundStyle(cat == currentCategory ? .red : .primary)
                         }
+                        .id("cat-\(cat)")
                     }
                 }
+            }
+            .onChange(of: currentCategory) { _, cat in
+                guard !cat.isEmpty else { return }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                    categoryProxy.scrollTo("cat-\(cat)", anchor: .center)
+                }
+            }
             }
             .frame(width: compact ? 72 : 84)
             .background(Color.gray.opacity(0.08))
 
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    Text(currentCategory)
-                        .font(.subheadline).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    ForEach(store.meals.filter { $0.category == currentCategory }) { meal in
+                    // 右侧默认展示该店全部商品、分类连续排下去，左侧只做快速定位
+                    ForEach(categories, id: \.self) { cat in
+                    Section {
+                    ForEach(store.meals.filter { $0.category == cat }) { meal in
                         HStack(alignment: .top, spacing: 12) {
                             ProductImageView(image: meal.image, size: compact ? 84 : 108)
                             VStack(alignment: .leading, spacing: 6) {
@@ -3549,11 +3598,58 @@ struct MenuView: View {
                             detailRounds = store.mealRoundsCache[meal.code]
                             detailMeal = meal
                         }
+                        .background {
+                            GeometryReader { cardGeo in
+                                let frame = cardGeo.frame(in: .named("menuList"))
+                                Color.clear.preference(
+                                    key: MenuCardPositionKey.self,
+                                    value: [MenuCardPosition(category: meal.category,
+                                                             minY: frame.minY, maxY: frame.maxY)])
+                            }
+                        }
+                    }
+                    } header: {
+                        Text(cat)
+                            .font(.subheadline.bold()).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, cat == categories.first ? 0 : 10)
+                            .id("menu-\(cat)")
+                    }
                     }
                 }
                 .padding(12)
             }
+            .coordinateSpace(name: "menuList")
+            .onPreferenceChange(MenuCardPositionKey.self) { positions in
+                // 第一个还没滑出顶部的餐品属于哪个分类，左侧就高亮哪个
+                let firstVisible = positions
+                    .filter { $0.maxY > 8 }
+                    .sorted { $0.minY < $1.minY }
+                    .first
+                guard let cat = firstVisible?.category else { return }
+                if let target = programmaticTarget {
+                    if cat == target { programmaticTarget = nil }
+                    return
+                }
+                if cat != currentCategory {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                        selectedCategory = cat
+                    }
+                }
+            }
+            .simultaneousGesture(DragGesture().onChanged { _ in
+                // 用户自己滑动就解除定位锁定，高亮立刻跟手
+                if programmaticTarget != nil { programmaticTarget = nil }
+            })
+            .onChange(of: menuScrollKey) { _, _ in
+                selectedCategory = nil
+                programmaticTarget = nil
+                if let first = categories.first {
+                    menuProxy.scrollTo("menu-\(first)", anchor: .top)
+                }
+            }
             .background(Design.pageBackground)
+        }
         }
         }
         .navigationTitle("菜单")
