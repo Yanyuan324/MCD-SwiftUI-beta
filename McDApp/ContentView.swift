@@ -467,6 +467,7 @@ final class AppStore: ObservableObject {
     @Published var priceChangeUp = true
     @Published var priceChangeToken = 0
     @Published var menuLoadError: String?
+    @Published var cloudMenuSupplementText: String?
     @Published var showPayReturnPrompt = false
     var didAutoClaim = false
     var pendingCoupon: MyCoupon?
@@ -1880,6 +1881,7 @@ final class AppStore: ObservableObject {
     /// 已有餐品只补图片/价格/原价，不覆盖 MCP 价格；云端独有且未售罄的
     /// 餐品追加到同名分类。失败静默，不影响点餐。
     func supplementCloudMenu() {
+        cloudMenuSupplementText = nil
         guard LoginMode.enabled(LoginMode.menuKey), let store = selectedStore else { return }
         let storeCode = store.storeCode
         let delivery = isDelivery
@@ -1920,6 +1922,8 @@ final class AppStore: ObservableObject {
                 indexByCode[meal.code] = index
             }
             var changed = false
+            var addedCount = 0
+            var filledCount = 0
             for category in wallet.cloudMenuCategories {
                 let categoryName = category.name.replacingOccurrences(of: "\n", with: "")
                 for product in category.products {
@@ -1935,6 +1939,7 @@ final class AppStore: ObservableObject {
                                 image: image, category: meal.category, tags: meal.tags,
                                 originalPrice: original)
                             changed = true
+                            filledCount += 1
                         }
                     } else if !product.sellout, let cents = product.priceCents {
                         merged.append(Meal(
@@ -1947,10 +1952,15 @@ final class AppStore: ObservableObject {
                             originalPrice: product.separatePriceCents.map { Double($0) / 100 }))
                         indexByCode[product.code] = merged.count - 1
                         changed = true
+                        addedCount += 1
                     }
                 }
             }
             if changed { meals = merged }
+            cloudMenuSupplementText = addedCount + filledCount > 0
+                ? "登录模式菜单已补全：新增 \(addedCount) 个餐品，补齐 \(filledCount) 个餐品的图片/价格"
+                : "登录模式菜单已读取，MCP 菜单已完整，无需补全"
+            AppLog.log("cloud", cloudMenuSupplementText ?? "")
             var catImgs = categoryImages
             for category in wallet.cloudMenuCategories {
                 let name = category.name.replacingOccurrences(of: "\n", with: "")
@@ -4789,6 +4799,16 @@ struct MenuView: View {
                 }
                 .padding(.horizontal)
                 .padding(.bottom, 8)
+            }
+            if let supplement = store.cloudMenuSupplementText {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.badge.key").foregroundStyle(.orange)
+                    Text(supplement).font(.caption).lineLimit(2)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10))
             }
             if let selected = store.selectedStore, !selected.isOpen, store.reservationDate == nil {
                 HStack(spacing: 8) {
