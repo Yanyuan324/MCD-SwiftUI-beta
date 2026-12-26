@@ -4638,8 +4638,9 @@ struct MenuView: View {
                         }
                     }
                     } header: {
-                        Text(cat)
+                        Text(cat.replacingOccurrences(of: "\n", with: " "))
                             .font(.subheadline.bold()).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.8).allowsTightening(true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, cat == categories.first ? 0 : 10)
                             .id("menu-\(cat)")
