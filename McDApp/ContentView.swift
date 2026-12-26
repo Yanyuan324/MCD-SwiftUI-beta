@@ -487,8 +487,8 @@ final class AppStore: ObservableObject {
             }
             let r = try await self.client.callTool(token: self.token, name: "create-order", arguments: args)
             let data = r.dict["data"] ?? r
-            let pay = data.str(["payH5Url", "payUrl", "payURL"])
-            let orderId = data.str(["orderId", "orderNo"])
+            let pay = Self.extractPayLink(r)
+            let orderId = Self.findField(r, keys: ["orderId", "orderNo"])
             let expire = (data.dict["orderDetail"] ?? data).str(["expirePayTime"])
             if !expire.isEmpty { self.payExpireText = expire }
             if let url = URL(string: pay), pay.hasPrefix("http") {
@@ -518,17 +518,91 @@ final class AppStore: ObservableObject {
         return cache[orderId] ?? ""
     }
 
-    func openPay(orderId: String, detail: JSONValue?) {
-        var link = ""
-        if let detail {
-            let d = detail.dict["data"] ?? detail
-            link = d.str(["payH5Url", "payUrl", "payURL"])
-            if link.isEmpty { link = findString(detail, keyContains: "pay") ?? "" }
+    static func findField(_ value: JSONValue, keys: [String], depth: Int = 0) -> String {
+        guard depth < 8 else { return "" }
+        switch value {
+        case .object(let d):
+            for k in keys {
+                if let v = d[k], !v.text.isEmpty { return v.text }
+            }
+            for v in d.values {
+                let s = findField(v, keys: keys, depth: depth + 1)
+                if !s.isEmpty { return s }
+            }
+            return ""
+        case .array(let a):
+            for v in a {
+                let s = findField(v, keys: keys, depth: depth + 1)
+                if !s.isEmpty { return s }
+            }
+            return ""
+        default:
+            return ""
         }
-        if link.isEmpty { link = cachedPayLink(orderId: orderId) }
+    }
+
+    static func extractPayLink(_ value: JSONValue, depth: Int = 0) -> String {
+        guard depth < 8 else { return "" }
+        switch value {
+        case .string(let s):
+            if let r = s.range(of: "https://m.mcd.cn/mcp/scanToPay[^\\s\"']*",
+                               options: .regularExpression) {
+                return String(s[r])
+            }
+            return ""
+        case .object(let d):
+            for k in ["payH5Url", "payUrl", "payURL", "payLink"] {
+                if let v = d[k]?.text, v.hasPrefix("http") { return v }
+            }
+            for v in d.values {
+                let s = extractPayLink(v, depth: depth + 1)
+                if !s.isEmpty { return s }
+            }
+            return ""
+        case .array(let a):
+            for v in a {
+                let s = extractPayLink(v, depth: depth + 1)
+                if !s.isEmpty { return s }
+            }
+            return ""
+        default:
+            return ""
+        }
+    }
+
+    func openPay(orderId: String, detail: JSONValue?) {
+        var link = cachedPayLink(orderId: orderId)
+        if link.isEmpty, let detail {
+            link = Self.extractPayLink(detail)
+            if link.isEmpty {
+                let payId = Self.findField(detail, keys: ["payId"])
+                if !payId.isEmpty, !orderId.isEmpty {
+                    link = "https://m.mcd.cn/mcp/scanToPay?orderId=\(orderId)&payId=\(payId)"
+                }
+            }
+        }
         if let url = URL(string: link), link.hasPrefix("http") {
             payRequest = PayRequest(url: url)
-        } else {
+            return
+        }
+        Task { @MainActor in
+            if let r = try? await client.callTool(token: token, name: "query-order",
+                                                  arguments: ["orderId": .string(orderId)]) {
+                var fresh = Self.extractPayLink(r)
+                if fresh.isEmpty {
+                    let payId = Self.findField(r, keys: ["payId"])
+                    if !payId.isEmpty, !orderId.isEmpty {
+                        fresh = "https://m.mcd.cn/mcp/scanToPay?orderId=\(orderId)&payId=\(payId)"
+                    }
+                }
+                if let url = URL(string: fresh), fresh.hasPrefix("http") {
+                    var cache = UserDefaults.standard.dictionary(forKey: "payLinkCache") as? [String: String] ?? [:]
+                    cache[orderId] = fresh
+                    UserDefaults.standard.set(cache, forKey: "payLinkCache")
+                    payRequest = PayRequest(url: url)
+                    return
+                }
+            }
             errorText = "没拿到这单的支付链接，去麦当劳 App 我的订单里付款吧"
         }
     }
@@ -536,7 +610,8 @@ final class AppStore: ObservableObject {
     func cancelOrder(orderId: String) async -> Bool {
         do {
             let r = try await client.callTool(token: token, name: "cancel-order",
-                                              arguments: ["orderId": .string(orderId)])
+                                              arguments: ["orderId": .string(orderId),
+                                                          "cancelReasonCode": .number(1)])
             let msg = r.str(["message"])
             if r.dict["success"]?.text == "否" || (!msg.isEmpty && msg != "请求成功" && r.dict["data"] == nil) {
                 errorText = "取消失败：\(msg.isEmpty ? "接口没返回原因" : msg)"
