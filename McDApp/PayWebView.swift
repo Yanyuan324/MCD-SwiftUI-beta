@@ -105,7 +105,7 @@ struct PaySheetView: View {
                     .tint(.green)
                     .foregroundStyle(.white)
                     .controlSize(.large)
-                    .disabled(nativeWallet.isPaying)
+                    .disabled(nativeWallet.isPaying || nativeWallet.isReconcilingExternal)
                     Button {
                         let orderId = orderIdFromPayURL(url)
                         let payId = payIdFromPayURL(url)
@@ -121,7 +121,7 @@ struct PaySheetView: View {
                     .tint(Color(red: 0.0, green: 0.67, blue: 0.96))
                     .foregroundStyle(.white)
                     .controlSize(.large)
-                    .disabled(nativeWallet.isPaying)
+                    .disabled(nativeWallet.isPaying || nativeWallet.isReconcilingExternal)
                     if let status = nativeWallet.statusText {
                         Text(status)
                             .font(.footnote)

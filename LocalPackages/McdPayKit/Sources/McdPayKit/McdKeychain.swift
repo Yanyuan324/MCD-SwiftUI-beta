@@ -18,11 +18,18 @@ public enum McdKeychain {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(lookup as CFDictionary)
-        var item = lookup
-        item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(item as CFDictionary, nil)
+        let changes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        // Prefer an in-place update. Deleting first could lose a newly rotated
+        // session if the subsequent add failed.
+        var status = SecItemUpdate(lookup as CFDictionary, changes as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = lookup
+            item.merge(changes) { _, new in new }
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
         guard status == errSecSuccess else { throw McdKeychainError.status(status) }
     }
 

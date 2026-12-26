@@ -33,9 +33,12 @@ struct McdNativeAccountView: View {
                     Button {
                         Task { await wallet.refreshWalletBalance() }
                     } label: {
-                        Label("验证登录并刷新余额", systemImage: "arrow.clockwise")
+                        HStack {
+                            if wallet.isCheckingBalance { ProgressView() }
+                            Text(wallet.isCheckingBalance ? "正在验证…" : "验证登录并刷新余额")
+                        }
                     }
-                    .disabled(wallet.isRefreshing)
+                    .disabled(wallet.isRefreshing || wallet.isCheckingBalance)
                 }
                 if let status = wallet.loginStatus {
                     Text(status).font(.footnote).foregroundStyle(.secondary)
