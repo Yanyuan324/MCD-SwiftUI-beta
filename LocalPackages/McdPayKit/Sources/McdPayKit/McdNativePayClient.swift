@@ -736,11 +736,11 @@ public actor McdNativePayClient {
     }
 
     /// Only the fixed API origin is reachable through this function.
-    private func api(
+    func api(
         method: String,
         path: String,
         params: [(String, String)] = [],
-        business: (String, String),
+        business: (String, String)?,
         body: Data? = nil
     ) async throws -> Any {
         let query = McdV4Signer.encodedQuery(params)
@@ -829,7 +829,7 @@ public actor McdNativePayClient {
         method: String,
         path: String,
         query: String,
-        business: (String, String),
+        business: (String, String)?,
         body: Data,
         moment: Date
     ) -> [String: String] {
@@ -847,10 +847,12 @@ public actor McdNativePayClient {
             "ct": session.ct,
             "v": session.v,
             "language": session.language,
-            "biz_from": business.0,
-            "biz_scenario": business.1,
             "x-mcd-gw-v": "1",
         ]
+        if let business {
+            headers["biz_from"] = business.0
+            headers["biz_scenario"] = business.1
+        }
         if !session.meddyId.isEmpty { headers["meddyid"] = session.meddyId }
         if let value = session.routingId, !value.isEmpty { headers["routingid"] = value }
         if let value = session.tid, !value.isEmpty { headers["tid"] = value }
