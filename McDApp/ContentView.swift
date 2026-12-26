@@ -11,6 +11,11 @@ struct PressScaleButtonStyle: ButtonStyle {
     }
 }
 
+struct StorePeriodOption {
+    let date: String
+    let text: String
+}
+
 struct Store: Identifiable {
     let id: String
     let name: String
@@ -20,9 +25,34 @@ struct Store: Identifiable {
     let distance: Double?
     var latitude: Double? = nil
     var longitude: Double? = nil
+    // 门店接口 reservationTimeOptions：如「早餐(05:14至10:15),午餐(10:44至14:15)」，各店时间不同
+    var periodOptions: [StorePeriodOption] = []
     var distanceText: String {
         guard let d = distance, d > 0 else { return "" }
         return d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000)
+    }
+}
+
+// 当前餐厅的一个用餐时段（早餐/午餐/下午茶/夜市/宵夜）
+struct MealPeriod: Equatable {
+    let name: String
+    let start: Date
+    let end: Date
+    var icon: String {
+        switch name {
+        case "早餐": return "sunrise.fill"
+        case "午餐": return "sun.max.fill"
+        case "下午茶": return "cup.and.saucer.fill"
+        case "夜市": return "fork.knife"
+        case "宵夜": return "moon.stars.fill"
+        default: return "clock.fill"
+        }
+    }
+    var endText: String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "HH:mm"
+        return f.string(from: end)
     }
 }
 
@@ -116,7 +146,20 @@ final class AppStore: ObservableObject {
         didSet { UserDefaults.standard.set(token, forKey: "mcpToken"); client.reset() }
     }
     @Published var stores: [Store] = []
-    @Published var selectedStore: Store?
+    @Published var selectedStore: Store? {
+        didSet {
+            if oldValue?.storeCode != selectedStore?.storeCode {
+                scheduleMealPeriodMonitoring()
+            } else {
+                updateCurrentMealPeriod()
+            }
+        }
+    }
+    @Published var currentMealPeriod: MealPeriod?
+    @Published var nextMealPeriod: MealPeriod?
+    @Published var mealPeriodWarning: String?
+    var mealPeriodTask: Task<Void, Never>?
+    var warnedMealPeriodKeys: Set<String> = []
     @Published var meals: [Meal] = []
     @Published var categoryImages: [String: String] = [:]
     @Published var pickupCartItems: [CartItem] = [] {
@@ -158,7 +201,9 @@ final class AppStore: ObservableObject {
         }
     }
     @Published var showSettings = false
-    @Published var isDelivery = false
+    @Published var isDelivery = false {
+        didSet { if oldValue != isDelivery { scheduleMealPeriodMonitoring() } }
+    }
     @Published var creatingOrder = false
     @Published var payReturnRefreshToken = 0
     @Published var autoClaimText: String?
@@ -254,6 +299,236 @@ final class AppStore: ObservableObject {
         guard let data = UserDefaults.standard.data(forKey: "orderHistoryCacheV1"),
               let list = try? JSONDecoder().decode([JSONValue].self, from: data) else { return [] }
         return list
+    }
+
+    // MARK: - 用餐时段
+    // 菜单接口不带时段；时段来自门店 reservationTimeOptions（实测各店不同，如早餐 05:14-10:15 / 07:14-10:15）。
+    // 那是可预约下单窗口，比真实时段各缩了约 14 分钟（早餐真实 05:00-10:29、午餐 10:30-14:29），
+    // 解析时把 :14/:44 的开始往前推 14 分钟、:15/:45 的结束往后推 14 分钟还原。
+    // 门店没给时段（再来一单等）时用全国常见时段兜底。
+    static func mealPeriodTemplate(_ store: Store?) -> [(name: String, startMin: Int, endMin: Int)] {
+        func minutes(_ text: String) -> Int? {
+            let parts = text.split(separator: ":").compactMap { Int($0) }
+            guard parts.count == 2 else { return nil }
+            return parts[0] * 60 + parts[1]
+        }
+        // 取日期最晚的一份（通常是明天全天），当作每天的模板
+        if let option = store?.periodOptions.max(by: { $0.date < $1.date }),
+           let regex = try? NSRegularExpression(pattern: "([^,，()]+)\\(([^)]+)\\)") {
+            let text = option.text as NSString
+            var result: [(String, Int, Int)] = []
+            for match in regex.matches(in: option.text, range: NSRange(location: 0, length: text.length)) {
+                let name = text.substring(with: match.range(at: 1))
+                    .trimmingCharacters(in: .whitespaces)
+                for range in text.substring(with: match.range(at: 2)).split(separator: ",") {
+                    let ends = range.split(separator: "至").map(String.init)
+                    guard ends.count == 2, var start = minutes(ends[0]), var end = minutes(ends[1])
+                    else { continue }
+                    if start % 60 == 14 || start % 60 == 44 { start -= 14 }
+                    if end % 60 == 15 || end % 60 == 45 { end += 14 }
+                    result.append((name, start, end))
+                }
+            }
+            if !result.isEmpty { return result }
+        }
+        return [("宵夜", 0, 299), ("早餐", 300, 629), ("午餐", 630, 869),
+                ("下午茶", 870, 1019), ("夜市", 1020, 1319), ("宵夜", 1320, 1439)]
+    }
+
+    func mealPeriods(around now: Date = Date()) -> [MealPeriod] {
+        let cal = Calendar.current
+        let template = Self.mealPeriodTemplate(selectedStore)
+        var periods: [MealPeriod] = []
+        for dayOffset in -1...2 {
+            guard let day = cal.date(byAdding: .day, value: dayOffset, to: cal.startOfDay(for: now))
+            else { continue }
+            for item in template {
+                let start = day.addingTimeInterval(TimeInterval(item.startMin * 60))
+                // 结束分钟含当分钟，如 10:29 指到 10:29:59
+                let end = day.addingTimeInterval(TimeInterval(item.endMin * 60 + 59))
+                periods.append(MealPeriod(name: item.name, start: start, end: end))
+            }
+        }
+        periods.sort { $0.start < $1.start }
+        // 宵夜跨零点被拆成两段，合并成一段
+        var merged: [MealPeriod] = []
+        for period in periods {
+            if let last = merged.last, last.name == period.name,
+               period.start.timeIntervalSince(last.end) <= 120 {
+                merged[merged.count - 1] = MealPeriod(name: last.name, start: last.start, end: period.end)
+            } else {
+                merged.append(period)
+            }
+        }
+        return merged
+    }
+
+    func updateCurrentMealPeriod(now: Date = Date()) {
+        let periods = mealPeriods(around: now)
+        currentMealPeriod = periods.first { $0.start <= now && now <= $0.end }
+        nextMealPeriod = periods.first { $0.start > now }
+    }
+
+    func mealPeriodKey(_ period: MealPeriod) -> String {
+        "\(selectedStore?.storeCode ?? "")|\(isDelivery ? "delivery" : "pickup")|\(period.name)|\(Int(period.start.timeIntervalSince1970))"
+    }
+
+    // 菜单是在哪个时段加载的，记下来；下次加载发现时段变了就清失效餐品
+    // （含退出重进、后台回来跨时段的情况）
+    var lastMenuPeriodKeys: [String: String] {
+        get { UserDefaults.standard.dictionary(forKey: "lastMenuPeriodKeysV1") as? [String: String] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "lastMenuPeriodKeysV1") }
+    }
+
+    func scheduleMealPeriodMonitoring() {
+        mealPeriodTask?.cancel()
+        mealPeriodTask = nil
+        updateCurrentMealPeriod()
+        guard let storeCode = selectedStore?.storeCode,
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        mealPeriodTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.selectedStore?.storeCode == storeCode else { return }
+                let now = Date()
+                self.updateCurrentMealPeriod(now: now)
+                if let current = self.currentMealPeriod {
+                    let remain = current.end.timeIntervalSince(now)
+                    if remain <= 300 {
+                        self.warnMealPeriodEndingSoon(current)
+                    }
+                    // 睡到「剩 5 分钟」或时段结束，哪个先到；最多睡 1 小时防系统时钟变化
+                    let wake = remain > 300 ? current.end.addingTimeInterval(-300)
+                                            : current.end.addingTimeInterval(1)
+                    let sleep = min(max(wake.timeIntervalSince(now), 1), 3600)
+                    try? await Task.sleep(nanoseconds: UInt64(sleep * 1_000_000_000))
+                    if Task.isCancelled { return }
+                    if Date() > current.end {
+                        // 到点：刷新菜单并清失效餐品；失败 1 分钟后重试
+                        if !(await self.handleMealPeriodTransition(from: current)) {
+                            try? await Task.sleep(nanoseconds: 60_000_000_000)
+                        }
+                    }
+                } else if let next = self.nextMealPeriod {
+                    // 时段间隙（还没开餐）：等下一个时段开始再刷新
+                    let sleep = min(max(next.start.timeIntervalSince(now), 1), 3600)
+                    try? await Task.sleep(nanoseconds: UInt64(sleep * 1_000_000_000))
+                    if Task.isCancelled { return }
+                    if Date() >= next.start, !self.meals.isEmpty {
+                        _ = await self.handleMealPeriodTransition(from: next)
+                    }
+                } else {
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                }
+            }
+        }
+    }
+
+    func warnMealPeriodEndingSoon(_ period: MealPeriod) {
+        let key = mealPeriodKey(period)
+        guard !warnedMealPeriodKeys.contains(key) else { return }
+        warnedMealPeriodKeys.insert(key)
+        let nextName = nextMealPeriod?.name ?? "下一时段"
+        mealPeriodWarning = "\(period.name)时段还剩约 5 分钟，\(period.endText) 后切到\(nextName)，菜单会自动刷新，\(period.name)餐品可能失效。想吃这时段的尽快下单哦"
+    }
+
+    // 回前台时检查：后台期间跨了时段就刷新；正好剩 5 分钟内也提醒
+    func checkMealPeriodOnActive() {
+        guard selectedStore != nil else { return }
+        updateCurrentMealPeriod()
+        if let current = currentMealPeriod, current.end.timeIntervalSinceNow <= 300,
+           current.end.timeIntervalSinceNow > 0 {
+            warnMealPeriodEndingSoon(current)
+        }
+        scheduleMealPeriodMonitoring()
+        if !meals.isEmpty, let current = currentMealPeriod {
+            let modeKey = "\(selectedStore?.storeCode ?? "")|\(isDelivery ? "delivery" : "pickup")"
+            if let last = lastMenuPeriodKeys[modeKey], last != mealPeriodKey(current) {
+                loadMenu()
+            }
+        }
+    }
+
+    func refreshSelectedStorePeriodOptions() async {
+        guard let current = selectedStore else { return }
+        var found: [Store] = []
+        if isDelivery, let addr = selectedAddress {
+            found = (try? await deliveryStores(for: addr)) ?? []
+        }
+        if found.first(where: { $0.storeCode == current.storeCode })?.periodOptions.isEmpty ?? true {
+            if let r = try? await client.callTool(token: token, name: "query-nearby-stores",
+                                                  arguments: ["beType": .number(1), "searchType": .number(1)]) {
+                found = Self.parseStores(r)
+            }
+        }
+        if let fresh = found.first(where: { $0.storeCode == current.storeCode }),
+           !fresh.periodOptions.isEmpty {
+            var updated = current
+            updated.periodOptions = fresh.periodOptions
+            selectedStore = updated
+            if !isDelivery { pickupStore = updated }
+        }
+    }
+
+    func handleMealPeriodTransition(from old: MealPeriod) async -> Bool {
+        await refreshSelectedStorePeriodOptions()
+        updateCurrentMealPeriod()
+        busy = true
+        defer { busy = false }
+        do {
+            try await loadMenuAsync()
+        } catch {
+            menuLoadError = "时段切换后菜单刷新失败，先看旧菜单：\(error.localizedDescription)"
+            return false
+        }
+        if let current = currentMealPeriod {
+            var text = "已进入\(current.name)时段，菜单已刷新"
+            if let removed = lastPeriodRemovedNames, !removed.isEmpty {
+                text += "，失效餐品已移出购物车：\(removed.joined(separator: "、"))"
+            }
+            autoClaimText = text
+        }
+        lastPeriodRemovedNames = nil
+        return true
+    }
+
+    var lastPeriodRemovedNames: [String]?
+
+    // 时段变了以后，购物车里新菜单没有的餐品、规格选项没了的套餐，移出去
+    func pruneCartForNewPeriod() async {
+        guard !cartItems.isEmpty, !meals.isEmpty else { return }
+        var kept: [CartItem] = []
+        var removed: [String] = []
+        for item in cartItems {
+            guard let meal = meals.first(where: { $0.code == item.meal.code }) else {
+                removed.append(item.meal.name)
+                continue
+            }
+            var valid = true
+            let comboCodes = (item.roundList?.list ?? []).flatMap {
+                ($0.dict["comboItemList"]?.list ?? []).map { $0.str(["code", "productCode"]) }
+            }.filter { !$0.isEmpty }
+            if !comboCodes.isEmpty || item.modification != nil {
+                if let rounds = try? await fetchMealRounds(meal) {
+                    let choiceCodes = Set(rounds.flatMap {
+                        MealDetailView.choices($0).map { $0.str(["code", "productCode"]) }
+                    })
+                    if !comboCodes.allSatisfy({ choiceCodes.contains($0) }) { valid = false }
+                    if item.modification != nil && mealModificationCache[meal.code] == nil { valid = false }
+                }
+            }
+            if valid {
+                kept.append(CartItem(id: item.id, meal: meal, quantity: item.quantity,
+                                     roundList: item.roundList, modification: item.modification,
+                                     specText: item.specText, extraPrice: item.extraPrice))
+            } else {
+                removed.append(item.meal.name)
+            }
+        }
+        if !removed.isEmpty {
+            cartItems = kept
+            lastPeriodRemovedNames = removed
+            autoClaimText = "时段变了，失效餐品已移出购物车：\(removed.joined(separator: "、"))"
+        }
     }
 
     func validateAndSaveToken(_ raw: String) async throws {
@@ -382,7 +657,11 @@ final class AppStore: ObservableObject {
                     beCode: item.str(["beCode"]),
                     distance: item.field(["distance"])?.number,
                     latitude: item.field(["latitude", "lat", "storeLatitude", "poiLatitude", "y"])?.number,
-                    longitude: item.field(["longitude", "lng", "lon", "storeLongitude", "poiLongitude", "x"])?.number
+                    longitude: item.field(["longitude", "lng", "lon", "storeLongitude", "poiLongitude", "x"])?.number,
+                    periodOptions: (item.dict["reservationTimeOptions"]?.list ?? []).compactMap { option in
+                        let text = option.str(["reservationOptionText"])
+                        return text.isEmpty ? nil : StorePeriodOption(date: option.str(["date"]), text: text)
+                    }
                 ))
             }
         }
@@ -930,6 +1209,18 @@ final class AppStore: ObservableObject {
                 : "菜单刷新没解析出来，先看旧菜单"
             if meals.isEmpty { errorText = menuLoadError }
         } else {
+            // 时段和上次加载菜单时不一样了（到点刷新/后台回来/重进 App），清掉失效餐品
+            updateCurrentMealPeriod()
+            if let current = currentMealPeriod {
+                let modeKey = "\(selectedStore?.storeCode ?? "")|\(isDelivery ? "delivery" : "pickup")"
+                let key = mealPeriodKey(current)
+                if let last = lastMenuPeriodKeys[modeKey], last != key {
+                    await pruneCartForNewPeriod()
+                }
+                var keys = lastMenuPeriodKeys
+                keys[modeKey] = key
+                lastMenuPeriodKeys = keys
+            }
             await applyPendingCouponIfNeeded()
         }
     }
@@ -1723,10 +2014,19 @@ struct ContentView: View {
                 .tag(1)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { store.refreshAfterPayReturnIfNeeded() }
+            if phase == .active {
+                store.refreshAfterPayReturnIfNeeded()
+                store.checkMealPeriodOnActive()
+            }
         }
-        .onAppear { store.autoClaimCouponsIfEnabled(); checkUpdateOnLaunch() }
-        .onChange(of: store.token) { _, _ in store.autoClaimCouponsIfEnabled(); checkUpdateOnLaunch() }
+        .onAppear {
+            store.autoClaimCouponsIfEnabled(); checkUpdateOnLaunch()
+            store.scheduleMealPeriodMonitoring()
+        }
+        .onChange(of: store.token) { _, _ in
+            store.autoClaimCouponsIfEnabled(); checkUpdateOnLaunch()
+            store.scheduleMealPeriodMonitoring()
+        }
         .overlay(alignment: .bottomTrailing) {
             if let text = store.autoClaimText {
                 Text(text)
@@ -1774,6 +2074,14 @@ struct ContentView: View {
             Button("不加入", role: .cancel) { store.cancelPendingDeliverySync() }
         } message: {
             Text((store.pendingDeliverySync?.issues ?? []).joined(separator: "\n"))
+        }
+        .alert("时段快结束了", isPresented: Binding(
+            get: { store.mealPeriodWarning != nil },
+            set: { if !$0 { store.mealPeriodWarning = nil } }
+        )) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(store.mealPeriodWarning ?? "")
         }
         .alert("付好了吗？", isPresented: $store.showPayReturnPrompt) {
             Button("去看订单") {
@@ -2373,6 +2681,25 @@ struct MenuView: View {
                     .layoutPriority(1)
                     .accessibilityLabel("切换餐厅")
                     Spacer(minLength: 0)
+                    if let period = store.currentMealPeriod {
+                        Label("\(period.name) · 至\(period.endText)", systemImage: period.icon)
+                            .font(.caption.bold())
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Design.brandYellow, in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                            .accessibilityLabel("当前时段 \(period.name)，到 \(period.endText)")
+                    } else if let next = store.nextMealPeriod {
+                        Label("\(next.name) \(next.start.formatted(date: .omitted, time: .shortened))开始",
+                              systemImage: next.icon)
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Color.gray.opacity(0.12), in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                    }
                 }
                 if let d = store.selectedStore?.distanceText, !d.isEmpty {
                     Text(d).font(.caption).foregroundStyle(.orange)
@@ -4040,11 +4367,6 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct SettingsView: View {
     @EnvironmentObject var store: AppStore
     @State private var draft = ""
-    @State private var updateText: String?
-    @State private var shareURL: URL?
-    @State private var downloadedURL: URL?
-    @State private var cacheText = "无"
-    @State private var checking = false
     @State private var showToken = true
     @State private var validatingToken = false
     @State private var tokenHint: String?
@@ -4052,117 +4374,10 @@ struct SettingsView: View {
     @AppStorage("couponBigCard") private var couponBigCard = true
     @AppStorage("autoClaimCoupons") private var autoClaimCoupons = true
     @AppStorage("autoClaimTip") private var autoClaimTip = true
-    @AppStorage("autoCheckUpdate") private var autoCheckUpdate = true
     @State private var claimingCoupons = false
     @State private var claimResultText: String?
     @State private var qqHint: String?
-    @AppStorage("defaultSigner") private var defaultSigner = ""
-    @State private var pendingIPA: String?
-    @State private var pendingVersion = ""
-    @State private var showSignerChoice = false
 
-    struct Signer: Identifiable {
-        let id: String
-        let name: String
-        let scheme: String
-        func url(ipa: String) -> URL? {
-            let enc = ipa.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? ipa
-            switch id {
-            case "lcsign": return URL(string: "loadcontroller://import?url=\(enc)&name=McDApp-unsigned.ipa")
-            case "altstore": return URL(string: "altstore://install?url=\(enc)")
-            default: return URL(string: "sidestore://install?url=\(enc)")
-            }
-        }
-        var installed: Bool {
-            guard let u = URL(string: "\(scheme)://") else { return false }
-            return UIApplication.shared.canOpenURL(u)
-        }
-    }
-    var signers: [Signer] {
-        [Signer(id: "lcsign", name: "LCsign", scheme: "loadcontroller"),
-         Signer(id: "altstore", name: "AltStore", scheme: "altstore"),
-         Signer(id: "sidestore", name: "SideStore", scheme: "sidestore")]
-    }
-    var installedSigners: [Signer] { signers.filter { $0.installed } }
-
-    func openSigner(_ signer: Signer, ipa: String, version: String) {
-        defaultSigner = signer.id
-        guard let url = signer.url(ipa: ipa) else { return }
-        UIApplication.shared.open(url) { ok in
-            if !ok {
-                Task { await downloadAndShare(ipa: ipa, version: version) }
-            } else {
-                updateText = "已打开 \(signer.name) 导入新版 \(version)"
-            }
-        }
-    }
-
-    func downloadAndShare(ipa: String, version: String) async {
-        do {
-            updateText = "发现新版 \(version)，正在下载…"
-            let (tmp, _) = try await URLSession.shared.download(from: URL(string: ipa)!)
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("McDApp-\(version).ipa")
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.moveItem(at: tmp, to: dest)
-            updateText = "新版 \(version) 已下载，选个签名软件打开"
-            downloadedURL = dest
-            shareURL = dest
-            refreshCache()
-        } catch {
-            updateText = "下载失败：\(error.localizedDescription)"
-        }
-    }
-
-    // 亲眼可见的验证：临时目录里更新包还剩多少
-    func refreshCache() {
-        let tmp = FileManager.default.temporaryDirectory
-        var total: Int64 = 0
-        if let files = try? FileManager.default.contentsOfDirectory(
-            at: tmp, includingPropertiesForKeys: [.fileSizeKey]) {
-            for f in files where f.lastPathComponent.hasPrefix("McDApp-") && f.pathExtension == "ipa" {
-                total += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-            }
-        }
-        cacheText = total == 0 ? "无" : String(format: "%.1f MB", Double(total) / 1024 / 1024)
-    }
-
-    var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.4"
-    }
-
-    func checkUpdate() {
-        checking = true
-        updateText = nil
-        Task {
-            defer { checking = false }
-            do {
-                let url = URL(string: "https://raw.githubusercontent.com/Yanyuan324/MCD-SwiftUI-beta/main/version.json")!
-                var req = URLRequest(url: url)
-                req.cachePolicy = .reloadIgnoringLocalCacheData
-                let (data, _) = try await URLSession.shared.data(for: req)
-                let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-                let latest = obj?["version"] as? String ?? ""
-                let ipa = obj?["ipa"] as? String ?? ""
-                if latest.isEmpty || !CheckUpdateView.isNewer(latest, than: currentVersion) {
-                    updateText = "已是最新版（\(currentVersion)）"
-                    return
-                }
-                let installed = installedSigners
-                if let def = installed.first(where: { $0.id == defaultSigner }) {
-                    openSigner(def, ipa: ipa, version: latest)
-                } else if !installed.isEmpty {
-                    pendingIPA = ipa
-                    pendingVersion = latest
-                    updateText = "发现新版 \(latest)，选个签名软件打开"
-                    showSignerChoice = true
-                } else {
-                    await downloadAndShare(ipa: ipa, version: latest)
-                }
-            } catch {
-                updateText = "检查更新失败：\(error.localizedDescription)"
-            }
-        }
-    }
     var body: some View {
         Form {
                 Section {
@@ -4241,24 +4456,6 @@ struct SettingsView: View {
                         Label("可领优惠券", systemImage: "ticket")
                     }
                 }
-                Section("版本") {
-                    Text("当前版本 \(currentVersion)")
-                    NavigationLink {
-                        CheckUpdateView()
-                    } label: {
-                        Label("检查更新", systemImage: "arrow.down.circle")
-                    }
-                    if let updateText {
-                        Text(updateText).font(.caption).foregroundStyle(.secondary)
-                    }
-                    LabeledContent("更新包缓存", value: cacheText)
-                    Picker("默认签名软件", selection: $defaultSigner) {
-                        Text("未设置").tag("")
-                        ForEach(signers) { signer in
-                            Text(signer.installed ? signer.name : "\(signer.name)（未安装）").tag(signer.id)
-                        }
-                    }
-                }
                 Section {
                     Text("作者：衍远").foregroundStyle(.secondary)
                     Button {
@@ -4294,33 +4491,6 @@ struct SettingsView: View {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(claimResultText ?? "")
-            }
-            .confirmationDialog("选个签名软件打开新版", isPresented: $showSignerChoice, titleVisibility: .visible) {
-                ForEach(installedSigners) { signer in
-                    Button(signer.name) {
-                        if let ipa = pendingIPA {
-                            openSigner(signer, ipa: ipa, version: pendingVersion)
-                        }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            }
-            .onAppear { draft = store.token; refreshCache() }
-            .sheet(item: Binding(
-                get: { shareURL.map { ShareItem(url: $0) } },
-                set: { shareURL = $0?.url }
-            ), onDismiss: {
-                // 兜底清理：分享页关掉后临时 IPA 一律删掉
-                if let u = downloadedURL {
-                    try? FileManager.default.removeItem(at: u)
-                    downloadedURL = nil
-                }
-                refreshCache()
-            }) { item in
-                ShareSheet(url: item.url) { _ in
-                    updateText = "分享结束，更新包已删除"
-                    refreshCache()
-                }
             }
     }
 }
