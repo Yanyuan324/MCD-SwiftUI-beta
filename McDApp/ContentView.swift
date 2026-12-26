@@ -3021,8 +3021,11 @@ final class AppStore: ObservableObject {
                 self.lastOrderedFingerprint = self.cartFingerprint
                 self.payURL = url
                 self.errorText = nil
-                let payOrderId = orderId.isEmpty ? orderIdFromPayURL(url) : orderId
-                openMcdCashier(orderId: payOrderId, onOpened: { self.markPayJump() }) { self.payRequest = PayRequest(url: url) }
+                // Present the in-app payment sheet first. It keeps the QR and
+                // explicit "open official app" fallback, and gives the signed-in
+                // member access to native wallet/Alipay options without an
+                // automatic app switch hiding them.
+                self.payRequest = PayRequest(url: url)
                 let amount = Self.amountText(r) ?? formatPrice(quote.payable)
                 self.priceText = "订单已创建" + (orderId.isEmpty ? "" : "（订单号 \(orderId)）") + (amount.isEmpty ? "" : "，应付 \(amount)") + "。请在 15 分钟内付款，超时订单失效。"
             } else {
@@ -3102,8 +3105,7 @@ final class AppStore: ObservableObject {
             link = "https://m.mcd.cn/mcp/scanToPay?orderId=\(orderId)"
         }
         if let url = URL(string: link), link.hasPrefix("http") {
-            let payOrderId = orderId.isEmpty ? orderIdFromPayURL(url) : orderId
-            openMcdCashier(orderId: payOrderId, onOpened: { self.markPayJump() }) { self.payRequest = PayRequest(url: url) }
+            self.payRequest = PayRequest(url: url)
         } else {
             errorText = "没拿到这单的支付链接，去麦当劳 App 我的订单里付款吧"
         }
@@ -6863,4 +6865,3 @@ struct ShareItem: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
 }
-
