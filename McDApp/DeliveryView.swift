@@ -135,3 +135,104 @@ struct DeliveryAddressView: View {
         }
     }
 }
+
+
+struct AddressManageView: View {
+    @EnvironmentObject var store: AppStore
+    @State private var loading = true
+    @State private var showForm = false
+    @State private var editing: DeliveryAddress? = nil
+    @State private var city = ""
+    @State private var contactName = ""
+    @State private var gender = "先生"
+    @State private var phone = ""
+    @State private var address = ""
+    @State private var addressDetail = ""
+    @State private var saving = false
+
+    var hidden: [DeliveryAddress] {
+        store.allAddresses.filter { store.hiddenAddressIDs.contains($0.id) }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Text("麦当劳接口没有删除和修改地址功能。删除是把地址在本 App 里隐藏，修改是新增一个新地址并隐藏旧的，官方账号里的旧地址还在。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if loading {
+                HStack { ProgressView(); Text("加载地址…") }
+            } else if store.addresses.isEmpty {
+                Section { Text("还没有配送地址").foregroundStyle(.secondary) }
+            } else {
+                Section("我的地址") {
+                    ForEach(store.addresses) { addr in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(addr.fullAddress)
+                            let sub = [addr.contactName, addr.phone].filter { !$0.isEmpty }.joined(separator: " ")
+                            if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        .swipeActions {
+                            Button("删除", role: .destructive) { store.hideAddress(addr.id) }
+                            Button("修改") {
+                                editing = addr
+                                contactName = addr.contactName
+                                phone = addr.phone
+                                address = addr.fullAddress
+                                showForm = true
+                            }.tint(.orange)
+                        }
+                    }
+                }
+            }
+            if !hidden.isEmpty {
+                Section("已隐藏（\(hidden.count)）") {
+                    ForEach(hidden) { addr in
+                        HStack {
+                            Text(addr.fullAddress).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("恢复") { store.restoreAddress(addr.id) }
+                        }
+                    }
+                }
+            }
+            Section {
+                Button(showForm ? "收起" : "新增地址") {
+                    editing = nil
+                    showForm.toggle()
+                }
+            }
+            if showForm {
+                Section(editing == nil ? "新增地址" : "修改地址（保存为新地址）") {
+                    TextField("城市，如：湛江市", text: $city)
+                    TextField("联系人姓名", text: $contactName)
+                    Picker("称呼", selection: $gender) {
+                        Text("先生").tag("先生")
+                        Text("女士").tag("女士")
+                    }
+                    TextField("手机号（11位）", text: $phone).keyboardType(.phonePad)
+                    TextField("配送地址，如：人民大道南34号", text: $address)
+                    TextField("门牌号，如：2单元508", text: $addressDetail)
+                    Button(saving ? "保存中…" : "保存地址") {
+                        saving = true
+                        Task {
+                            defer { saving = false }
+                            if await store.createAddress(city: city, contactName: contactName,
+                                                         gender: gender, phone: phone,
+                                                         address: address, addressDetail: addressDetail) {
+                                if let old = editing { store.hideAddress(old.id) }
+                                editing = nil
+                                showForm = false
+                            }
+                        }
+                    }
+                    .disabled(saving || city.isEmpty || contactName.isEmpty || phone.count != 11 || address.isEmpty || addressDetail.isEmpty)
+                }
+            }
+        }
+        .navigationTitle("地址管理")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { Button("刷新") { Task { await store.loadAddresses() } } }
+        .task { await store.loadAddresses(); loading = false }
+    }
+}
