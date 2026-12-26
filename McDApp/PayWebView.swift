@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 import UIKit
+import WebKit
 
 func qrImage(from text: String) -> UIImage? {
     let filter = CIFilter.qrCodeGenerator()
@@ -107,6 +108,54 @@ struct PaySheetView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
+            }
+        }
+    }
+}
+
+
+/// 临时测试：App 内 WebView 打开原始 payH5Url，看旧 H5 支付还能不能用。
+struct H5PaySheetView: View {
+    @Environment(\.dismiss) var dismiss
+    let url: URL
+    var body: some View {
+        NavigationStack {
+            H5WebView(url: url)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle("H5支付（测试）")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { dismiss() }
+                    }
+                }
+        }
+    }
+}
+
+struct H5WebView: UIViewRepresentable {
+    let url: URL
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> WKWebView {
+        let web = WKWebView()
+        web.navigationDelegate = context.coordinator
+        web.load(URLRequest(url: url))
+        return web
+    }
+    func updateUIView(_ web: WKWebView, context: Context) {}
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let u = navigationAction.request.url,
+                  let scheme = u.scheme?.lowercased() else {
+                decisionHandler(.allow); return
+            }
+            if scheme == "http" || scheme == "https" || scheme == "about" {
+                decisionHandler(.allow)
+            } else {
+                // 微信/支付宝/麦当劳 App 等外部 scheme 交给系统打开，页面留在原地
+                UIApplication.shared.open(u, options: [:], completionHandler: nil)
+                decisionHandler(.cancel)
             }
         }
     }
