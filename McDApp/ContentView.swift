@@ -93,6 +93,9 @@ final class AppStore: ObservableObject {
     @Published var errorText: String?
     @Published var priceText: String?
     @Published var payURL: URL?
+    @Published var takeWayCode = "take-in-store"
+    @Published var takeWays: [(String, String)] = [("eat-in", "堂食"), ("take-in-store", "打包带走")]
+    @Published var payExpireText: String?
     @Published var coupons: [JSONValue] = []
     @Published var account: JSONValue?
     @Published var orders: [JSONValue] = []
@@ -296,22 +299,67 @@ final class AppStore: ObservableObject {
         return args
     }
 
+    func applyTakeWays(_ r: JSONValue) {
+        let data = r.dict["data"] ?? r
+        let list = data.dict["takeWayList"]?.list ?? []
+        let ways = list.compactMap { item -> (String, String)? in
+            let code = item.str(["code"])
+            if code.isEmpty { return nil }
+            let title = item.str(["title", "subtitle", "name"])
+            return (code, title.isEmpty ? code : title)
+        }
+        if !ways.isEmpty {
+            takeWays = ways
+            if !ways.contains(where: { $0.0 == takeWayCode }) {
+                takeWayCode = ways.first!.0
+            }
+        }
+    }
+
+    static func amountText(_ r: JSONValue) -> String? {
+        let data = r.dict["data"] ?? r
+        if let fen = data.field(["price"])?.number, fen > 0 {
+            return formatPrice(fen / 100)
+        }
+        let yuan = data.str(["realTotalAmount", "payAmount", "totalAmount"])
+        if !yuan.isEmpty, let v = Double(yuan) { return formatPrice(v) }
+        return nil
+    }
+
     func calculate() {
         run {
             let r = try await self.client.callTool(token: self.token, name: "calculate-price", arguments: self.orderArgs())
-            self.priceText = Self.summarize(r)
+            self.applyTakeWays(r)
+            if let amount = Self.amountText(r) {
+                self.priceText = "应付金额：\(amount)"
+            } else {
+                let msg = r.str(["message"])
+                self.priceText = (msg.isEmpty || msg == "请求成功") ? "算价完成，但没解析出金额" : "算价失败：\(msg)"
+            }
         }
     }
 
     func createOrder() {
         run {
-            let r = try await self.client.callTool(token: self.token, name: "create-order", arguments: self.orderArgs())
-            if let s = findString(r, keyContains: "pay"), let url = URL(string: s) {
+            let calc = try await self.client.callTool(token: self.token, name: "calculate-price", arguments: self.orderArgs())
+            self.applyTakeWays(calc)
+            var args = self.orderArgs()
+            args["takeWayCode"] = .string(self.takeWayCode)
+            let r = try await self.client.callTool(token: self.token, name: "create-order", arguments: args)
+            let data = r.dict["data"] ?? r
+            let pay = data.str(["payH5Url", "payUrl", "payURL"])
+            let orderId = data.str(["orderId", "orderNo"])
+            let expire = (data.dict["orderDetail"] ?? data).str(["expirePayTime"])
+            if !expire.isEmpty { self.payExpireText = expire }
+            if let url = URL(string: pay), pay.hasPrefix("http") {
                 self.payURL = url
-            } else if let s = findString(r, keyContains: "url"), let url = URL(string: s) {
-                self.payURL = url
+                let amount = Self.amountText(r) ?? Self.amountText(calc) ?? ""
+                self.priceText = "订单已创建" + (orderId.isEmpty ? "" : "（订单号 \(orderId)）") + (amount.isEmpty ? "" : "，应付 \(amount)") + "。请在 15 分钟内付款，超时订单失效。"
             } else {
-                self.priceText = "订单已创建，但没找到支付链接。返回：" + Self.summarize(r)
+                let msg = r.str(["message"])
+                self.priceText = (msg.isEmpty || msg == "请求成功")
+                    ? "订单状态未知，请去麦当劳 App 我的订单核对，不要重复下单"
+                    : "下单失败：\(msg)"
             }
         }
     }
@@ -785,14 +833,39 @@ struct CartView: View {
                 if store.cartItems.isEmpty {
                     Text("购物车是空的，去点餐页选餐品").foregroundStyle(.secondary)
                 }
-                if let text = store.priceText {
-                    Section("算价结果") { Text(text) }
+                Section("取餐方式") {
+                    Picker("取餐方式", selection: $store.takeWayCode) {
+                        ForEach(store.takeWays, id: \.0) { code, title in
+                            Text(title).tag(code)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section {
+                    HStack {
+                        Text("合计")
+                        Spacer()
+                        Text(formatPrice(store.cartTotal)).font(.headline).foregroundStyle(.orange)
+                    }
+                    if let text = store.priceText {
+                        Text(text)
+                    }
                 }
                 Section {
                     Button("算价") { store.calculate() }
-                    Button("下单") { store.createOrder() }
-                    if let url = store.payURL {
-                        Button("打开支付链接") { openURL(url) }
+                        .disabled(store.cartItems.isEmpty)
+                    Button("确认下单") { store.createOrder() }
+                        .disabled(store.cartItems.isEmpty)
+                }
+                if let url = store.payURL {
+                    Section("付款") {
+                        Button("微信支付") { openURL(url) }
+                        Button("支付宝支付") { openURL(url) }
+                        Text("麦当劳只返回一个统一支付链接，两个按钮打开的是同一个链接，付款在打开的页面里选微信或支付宝；也可以去麦当劳 App 我的订单里付。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let expire = store.payExpireText {
+                            Text("支付截止：\(expire)").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
