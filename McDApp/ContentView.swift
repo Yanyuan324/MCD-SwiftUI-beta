@@ -101,6 +101,7 @@ final class AppStore: ObservableObject {
         }
     }
     var cartCount: Int { cart.values.reduce(0, +) }
+    var cartTotal: Double { cartMeals.reduce(0) { $0 + ($1.0.price ?? 0) * Double($1.1) } }
 
     private func run(_ work: @escaping () async throws -> Void) {
         busy = true
@@ -147,7 +148,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func searchNearby(location: CLLocation, autoSelect: Bool) async {
+    func searchNearby(location: CLLocation, autoSelect: Bool) async -> Bool {
         busy = true
         errorText = nil
         defer { busy = false }
@@ -175,14 +176,18 @@ final class AppStore: ObservableObject {
             }
             stores = found
             if found.isEmpty {
-                errorText = "附近没找到餐厅，用下面手动搜试试"
+                errorText = "附近没找到餐厅，点右上角放大镜手动搜"
+                return false
             } else if autoSelect, let first = found.first {
                 selectedStore = first
                 cart = [:]
                 loadMenu()
+                return true
             }
+            return false
         } catch {
             errorText = error.localizedDescription
+            return false
         }
     }
 
@@ -328,6 +333,9 @@ struct ContentView: View {
         TabView {
             OrderView()
                 .tabItem { Label("点餐", systemImage: "bag") }
+            CartView()
+                .tabItem { Label("购物车", systemImage: "cart") }
+                .badge(store.cartCount)
             MineView()
                 .tabItem { Label("我的", systemImage: "person") }
             SettingsView()
@@ -350,39 +358,115 @@ struct ContentView: View {
 struct OrderView: View {
     @EnvironmentObject var store: AppStore
     @StateObject private var locationManager = LocationManager()
-    @State private var city = ""
-    @State private var keyword = ""
-    @State private var showCart = false
+    @State private var showMenu = false
+    @State private var locating = false
 
-    var categories: [String] {
-        var seen: [String] = []
-        for m in store.meals where !seen.contains(m.category) { seen.append(m.category) }
-        return seen
+    func locate() {
+        locating = true
+        Task {
+            defer { locating = false }
+            if let loc = await locationManager.requestOnce() {
+                if await store.searchNearby(location: loc, autoSelect: true) {
+                    showMenu = true
+                }
+            } else {
+                store.errorText = locationManager.denied ? "定位权限没开，去系统设置里打开，或点右上角放大镜手动搜" : "定位失败，点右上角放大镜手动搜"
+            }
+        }
+    }
+
+    func pick(_ s: Store) {
+        store.selectedStore = s
+        store.cart = [:]
+        store.loadMenu()
+        showMenu = true
     }
 
     var body: some View {
         NavigationStack {
             List {
-                Section("选门店（到店取餐）") {
-                    Button {
-                        Task {
-                            if let loc = await locationManager.requestOnce() {
-                                await store.searchNearby(location: loc, autoSelect: false)
-                            } else {
-                                store.errorText = locationManager.denied ? "定位权限没开，去系统设置里打开，或手动搜" : "定位失败，手动搜试试"
+                Section {
+                    Button { locate() } label: {
+                        Label(locating ? "定位中…" : "获取定位", systemImage: "location")
+                    }
+                    .disabled(locating)
+                    if let s = store.selectedStore {
+                        Button { showMenu = true } label: {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text("当前餐厅：\(s.name)").foregroundStyle(.primary)
+                                    if !s.distanceText.isEmpty {
+                                        Text(s.distanceText).font(.caption).foregroundStyle(.orange)
+                                    }
+                                }
+                                Spacer()
+                                Text("去点餐").foregroundStyle(.orange)
                             }
                         }
-                    } label: {
-                        Label("定位找附近餐厅", systemImage: "location")
                     }
-                    TextField("城市，如：深圳", text: $city)
-                    TextField("关键词，如：海岸城", text: $keyword)
-                    Button("搜门店") { store.searchStores(city: city, keyword: keyword) }
+                }
+                if !store.stores.isEmpty {
+                    Section("附近餐厅") {
+                        ForEach(store.stores) { s in
+                            Button { pick(s) } label: {
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        Text(s.name).foregroundStyle(.primary)
+                                        if !s.address.isEmpty {
+                                            Text(s.address).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        if !s.distanceText.isEmpty {
+                                            Text(s.distanceText).font(.caption).foregroundStyle(.orange)
+                                        }
+                                    }
+                                    Spacer()
+                                    if store.selectedStore?.id == s.id {
+                                        Image(systemName: "checkmark").foregroundStyle(.orange)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("麦当劳")
+            .toolbar {
+                NavigationLink {
+                    SearchStoresView(showMenu: $showMenu)
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+            }
+            .navigationDestination(isPresented: $showMenu) {
+                MenuView()
+            }
+        }
+    }
+}
+
+struct SearchStoresView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
+    @Binding var showMenu: Bool
+    @State private var city = ""
+    @State private var keyword = ""
+
+    var body: some View {
+        List {
+            Section("搜餐厅") {
+                TextField("城市，如：深圳", text: $city)
+                TextField("关键词，如：海岸城", text: $keyword)
+                Button("搜门店") { store.searchStores(city: city, keyword: keyword) }
+            }
+            if !store.stores.isEmpty {
+                Section("餐厅") {
                     ForEach(store.stores) { s in
                         Button {
                             store.selectedStore = s
                             store.cart = [:]
                             store.loadMenu()
+                            dismiss()
+                            showMenu = true
                         } label: {
                             HStack {
                                 VStack(alignment: .leading) {
@@ -402,51 +486,97 @@ struct OrderView: View {
                         }
                     }
                 }
-                ForEach(categories, id: \.self) { cat in
-                    Section(cat) {
-                        ForEach(store.meals.filter { $0.category == cat }) { meal in
-                            HStack(spacing: 12) {
-                                if let url = URL(string: meal.image), meal.image.hasPrefix("http") {
-                                    AsyncImage(url: url) { img in
-                                        img.resizable().scaledToFill()
-                                    } placeholder: {
-                                        Color.gray.opacity(0.15)
-                                    }
-                                    .frame(width: 56, height: 56)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                }
-                                VStack(alignment: .leading) {
-                                    Text(meal.name)
-                                    if let p = meal.price {
-                                        Text(formatPrice(p)).font(.subheadline).foregroundStyle(.orange)
-                                    }
-                                }
-                                Spacer()
-                                Stepper(value: Binding(
-                                    get: { store.cart[meal.code] ?? 0 },
-                                    set: { store.cart[meal.code] = $0 }
-                                ), in: 0...20) {
-                                    Text("\(store.cart[meal.code] ?? 0)")
-                                }
-                                .fixedSize()
-                            }
+            }
+        }
+        .navigationTitle("搜索餐厅")
+    }
+}
+
+struct MenuView: View {
+    @EnvironmentObject var store: AppStore
+    @State private var selectedCategory: String?
+    @State private var showCart = false
+
+    var categories: [String] {
+        var seen: [String] = []
+        for m in store.meals where !seen.contains(m.category) { seen.append(m.category) }
+        return seen
+    }
+    var currentCategory: String { selectedCategory ?? categories.first ?? "" }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(categories, id: \.self) { cat in
+                        Button {
+                            selectedCategory = cat
+                        } label: {
+                            Text(cat)
+                                .font(.subheadline)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .padding(.horizontal, 4)
+                                .background(cat == currentCategory ? Color.white : Color.gray.opacity(0.12))
+                                .foregroundStyle(cat == currentCategory ? .orange : .primary)
                         }
                     }
                 }
             }
-            .navigationTitle("麦当劳")
-            .toolbar {
-                Button("购物车（\(store.cartCount)）") { showCart = true }
-                    .disabled(store.cartCount == 0)
-            }
-            .sheet(isPresented: $showCart) { CartView() }
-            .task {
-                if store.stores.isEmpty, !store.token.isEmpty,
-                   let loc = await locationManager.requestOnce() {
-                    await store.searchNearby(location: loc, autoSelect: true)
+            .frame(width: 92)
+            .background(Color.gray.opacity(0.12))
+
+            List(store.meals.filter { $0.category == currentCategory }) { meal in
+                HStack(spacing: 12) {
+                    if let url = URL(string: meal.image), meal.image.hasPrefix("http") {
+                        AsyncImage(url: url) { img in
+                            img.resizable().scaledToFill()
+                        } placeholder: {
+                            Color.gray.opacity(0.15)
+                        }
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    VStack(alignment: .leading) {
+                        Text(meal.name)
+                        if let p = meal.price {
+                            Text(formatPrice(p)).font(.subheadline).foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    Stepper(value: Binding(
+                        get: { store.cart[meal.code] ?? 0 },
+                        set: { store.cart[meal.code] = $0 }
+                    ), in: 0...20) {
+                        Text("\(store.cart[meal.code] ?? 0)")
+                    }
+                    .fixedSize()
                 }
             }
+            .listStyle(.plain)
         }
+        .navigationTitle(store.selectedStore?.name ?? "菜单")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(formatPrice(store.cartTotal))
+                        .font(.headline).foregroundStyle(.orange)
+                    Text("已选 \(store.cartCount) 件")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("结算") { showCart = true }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(store.cartCount == 0)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 10)
+            .background(.bar)
+        }
+        .sheet(isPresented: $showCart) { CartView() }
     }
 }
 
