@@ -20,6 +20,7 @@ targets:
         MARKETING_VERSION: "1.1.8"
         CURRENT_PROJECT_VERSION: "8"
         SWIFT_VERSION: "5.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: "用来找你附近的麦当劳餐厅"
