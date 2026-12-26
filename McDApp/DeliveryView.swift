@@ -157,7 +157,7 @@ struct AddressManageView: View {
     var body: some View {
         List {
             Section {
-                Text("删除只在本 App 隐藏，官方账号里还在；修改会新增一个新地址并隐藏旧地址，下单用新地址。")
+                Text("隐藏只在本 App 生效，官方账号里还在；修改会新增一个新地址并隐藏旧地址，下单用新地址。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if loading {
@@ -173,7 +173,7 @@ struct AddressManageView: View {
                             if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
                         }
                         .swipeActions {
-                            Button("删除", role: .destructive) { store.hideAddress(addr.id) }
+                            Button("隐藏") { store.hideAddress(addr.id) }.tint(.gray)
                             Button("修改") {
                                 editing = addr
                                 contactName = addr.contactName
