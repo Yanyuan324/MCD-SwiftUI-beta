@@ -19,14 +19,68 @@ struct CouponAssistantView: View {
     @State private var detailItem: ClaimableCouponItem?
     @AppStorage("couponBigCard") private var couponBigCard = true
 
-    func parseItems(_ r: JSONValue) -> [ClaimableCouponItem] {
+
+    func truthy(_ v: JSONValue) -> Bool {
+        switch v {
+        case .bool(let b): return b
+        case .number(let n): return n != 0
+        case .string(let t):
+            return ["true", "yes", "y", "1", "是"].contains(t.lowercased())
+        default: return false
+        }
+    }
+
+    func explicitlyClaimable(_ item: JSONValue) -> Bool {
+        var result = false
+        CouponFieldSupport.walk(item) { key, v in
+            if ["canclaim", "claimable", "canreceive", "receivable", "isavailable", "available"].contains(key),
+               truthy(v) { result = true }
+        }
+        return result
+    }
+
+    func alreadyClaimed(_ item: JSONValue) -> Bool {
+        var claimed = false
+        CouponFieldSupport.walk(item) { key, v in
+            let claimedKeys = ["isreceived", "received", "hasreceived", "alreadyreceived",
+                               "isclaimed", "claimed", "hasclaimed", "alreadyclaimed",
+                               "isobtained", "obtained", "isbound", "bound", "hasbound",
+                               "hascoupon", "owned", "isowned", "participated", "hasparticipated",
+                               "isget", "hasget", "gotten"]
+            if claimedKeys.contains(key), truthy(v) { claimed = true }
+            if ["canclaim", "claimable", "canreceive", "receivable"].contains(key),
+               case .bool(false) = v { claimed = true }
+            if ["remainclaimcount", "claimablecount", "canclaimcount", "userremaincount",
+                "remaincount", "leftcount"].contains(key),
+               let n = v.number, n <= 0 { claimed = true }
+            let statusKeys = ["status", "statustext", "state", "statetext", "claimstatus",
+                              "receivestatus", "buttontext", "btntext", "actiontext",
+                              "tag", "label", "tip", "tips"]
+            if statusKeys.contains(key) {
+                let t = v.text
+                if ["已领取", "已领到", "已抢到", "已兑换", "已到账", "领取成功",
+                    "已参与", "已领完", "已抢完", "已售罄", "已结束"].contains(where: { t.contains($0) }) {
+                    claimed = true
+                }
+            }
+        }
+        return claimed
+    }
+
+    func parseItems(_ r: JSONValue, myIds: Set<String> = [], myNames: Set<String> = []) -> [ClaimableCouponItem] {
         var seen = Set<String>()
         var out: [ClaimableCouponItem] = []
         for arr in findArrays(r) {
             for (i, item) in arr.enumerated() {
                 let name = item.str(["couponName", "name", "title", "prizeName"])
                 guard !name.isEmpty else { continue }
+                if alreadyClaimed(item) { continue }
                 let rawId = item.str(["couponId", "id", "code", "couponCode"])
+                let normalizedName = name.filter { !$0.isWhitespace }
+                if !explicitlyClaimable(item),
+                   (!rawId.isEmpty && myIds.contains(rawId)) || myNames.contains(normalizedName) {
+                    continue
+                }
                 let key = rawId.isEmpty ? name : rawId
                 guard !seen.contains(key) else { continue }
                 seen.insert(key)
@@ -59,7 +113,23 @@ struct CouponAssistantView: View {
             defer { loading = false }
             do {
                 let r = try await store.client.callTool(token: store.token, name: "available-coupons", arguments: [:])
-                coupons = parseItems(r)
+                var myIds = Set<String>()
+                var myNames = Set<String>()
+                if let mine = try? await store.client.callTool(token: store.token, name: "query-my-coupons", arguments: [:]) {
+                    for arr in findArrays(mine) {
+                        for item in arr {
+                            let n = item.str(["couponName", "name", "title", "prizeName"])
+                            guard !n.isEmpty else { continue }
+                            myNames.insert(n.filter { !$0.isWhitespace })
+                            for k in ["couponId", "id", "userCouponId", "couponCode", "code", "serialNo",
+                                      "activityId", "campaignId", "templateId", "couponTemplateId"] {
+                                let v = item.str([k])
+                                if !v.isEmpty { myIds.insert(v) }
+                            }
+                        }
+                    }
+                }
+                coupons = parseItems(r, myIds: myIds, myNames: myNames)
             } catch {
                 errorText = error.localizedDescription
             }
