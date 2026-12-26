@@ -352,11 +352,12 @@ struct OrdersView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    Text("没有更多了 · 官方只给最近 10 单，更早的靠本地记录慢慢攒")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.vertical, 8)
                 }
+                Text("官方限制只能获取最近十单，更早的靠本地记录慢慢攒")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
             }
             .padding(.vertical, 12)
         }
