@@ -42,6 +42,7 @@ struct LotteryView: View {
     @State private var resultText: String?
     @State private var errorText: String?
     @State private var drawRecords: [DrawRecord] = []
+    @State private var showRecords = false
 
     private var data: JSONValue {
         guard let info else { return .null }
@@ -284,45 +285,52 @@ struct LotteryView: View {
                     ForEach(myPrizes) { p in prizeRow(p) }
                 }
             }
-            Section {
-                if drawRecords.isEmpty {
-                    Text("还没有抽奖记录").foregroundStyle(.secondary)
-                } else {
-                    ForEach(drawRecords) { r in
-                        HStack(spacing: 12) {
-                            if r.win {
-                                ProductImageView(image: r.image, size: 44)
-                            } else {
-                                Image(systemName: "ticket")
-                                    .frame(width: 44, height: 44)
-                                    .foregroundStyle(.secondary)
-                            }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(r.win ? "抽中：\(r.text)" : (r.text == "请求成功" ? "没抽中" : r.text))
-                                    .foregroundStyle(r.win ? .red : .secondary)
-                                    .fontWeight(r.win ? .bold : .regular)
-                                Text(r.timeText).font(.footnote).foregroundStyle(.secondary)
+        }
+        .navigationTitle("积分抽奖")
+        .refreshable { load() }
+        .toolbar {
+            Button("抽奖记录") { showRecords = true }
+        }
+        .sheet(isPresented: $showRecords) {
+            NavigationStack {
+                List {
+                    if drawRecords.isEmpty {
+                        Text("还没有抽奖记录").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(drawRecords) { r in
+                            HStack(spacing: 12) {
+                                if r.win {
+                                    ProductImageView(image: r.image, size: 44)
+                                } else {
+                                    Image(systemName: "ticket")
+                                        .frame(width: 44, height: 44)
+                                        .foregroundStyle(.secondary)
+                                }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(r.win ? "抽中：\(r.text)" : (r.text == "请求成功" ? "没抽中" : r.text))
+                                        .foregroundStyle(r.win ? .red : .secondary)
+                                        .fontWeight(r.win ? .bold : .regular)
+                                    Text(r.timeText).font(.footnote).foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
                 }
-            } header: {
-                HStack {
-                    Text("抽奖记录")
-                    Spacer()
-                    if !drawRecords.isEmpty {
-                        Button("清空") {
-                            drawRecords = []
-                            UserDefaults.standard.removeObject(forKey: "lotteryDrawRecords")
+                .navigationTitle("抽奖记录")
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        if !drawRecords.isEmpty {
+                            Button("清空") {
+                                drawRecords = []
+                                UserDefaults.standard.removeObject(forKey: "lotteryDrawRecords")
+                            }
                         }
-                        .font(.footnote)
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("好") { showRecords = false }
                     }
                 }
             }
-        }
-        .navigationTitle("积分抽奖")
-        .toolbar {
-            Button("刷新") { load() }.disabled(loading || drawing)
         }
         .onAppear { loadRecords(); if info == nil { load() } }
         .sheet(isPresented: $showTenResults) {
