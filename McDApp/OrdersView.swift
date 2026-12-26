@@ -341,6 +341,7 @@ struct ProductImageView: View {
 
 struct OrdersView: View {
     @EnvironmentObject var store: AppStore
+    @ObservedObject var wallet = McdNativeWalletBridge.shared
     @State private var categoryFilter: String?
     @State private var reorderCandidate: OrderInfo?
 
@@ -390,7 +391,26 @@ struct OrdersView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                Text("官方限制只能获取最近十单，更早的是本地快照，靠本地记录慢慢攒")
+                if LoginMode.enabled(LoginMode.ordersKey) && wallet.configured && wallet.cloudOrderHasNext {
+                    Button {
+                        store.loadMoreCloudOrders()
+                    } label: {
+                        HStack {
+                            if wallet.cloudOrderLoading { ProgressView() }
+                            Text(wallet.cloudOrderLoading ? "加载中…" : "加载更早订单")
+                        }
+                        .font(.subheadline)
+                        .padding(.horizontal, 18).padding(.vertical, 9)
+                        .background(Design.brandYellow)
+                        .foregroundStyle(.black)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(wallet.cloudOrderLoading)
+                }
+                Text(LoginMode.enabled(LoginMode.ordersKey) && wallet.configured && wallet.cloudOrderLoaded
+                     ? "云端订单显示最近一年，点上方按钮继续加载更早的"
+                     : "官方限制只能获取最近十单，更早的是本地快照，靠本地记录慢慢攒")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
@@ -417,7 +437,7 @@ struct OrdersView: View {
         } message: {
             Text("会切到「\(reorderCandidate?.storeName ?? "")」，并用这单的餐品替换当前购物车。规格按默认，价格以当前菜单为准。")
         }
-        .onAppear { if !store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.busy { store.loadOrders() } }
+        .onAppear { if !store.busy { store.loadOrders() } }
     }
 
     @ViewBuilder
