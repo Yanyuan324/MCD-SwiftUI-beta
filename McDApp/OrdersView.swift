@@ -21,6 +21,7 @@ struct OrderInfo {
     let deliveryStatus: String
     let amount: Double?
     let products: [OrderProduct]
+    let category: String
     var totalCount: Int { products.reduce(0) { $0 + $1.quantity } }
     var tagText: String { isDelivery ? "麦乐送" : "到店取餐" }
     var isPendingPay: Bool { status.contains("待支付") || status.contains("未支付") || status.contains("待付款") }
@@ -141,6 +142,59 @@ func parseDeliveryStatus(_ d: JSONValue, fallback: String) -> String {
     return fallback
 }
 
+
+func collectDicts(_ value: JSONValue, depth: Int = 0) -> [[String: JSONValue]] {
+    guard depth < 7 else { return [] }
+    switch value {
+    case .object(let d):
+        var out = [d]
+        for v in d.values { out += collectDicts(v, depth: depth + 1) }
+        return out
+    case .array(let a):
+        return a.flatMap { collectDicts($0, depth: depth + 1) }
+    default:
+        return []
+    }
+}
+
+func deepField(_ value: JSONValue, _ keys: [String]) -> JSONValue? {
+    let lowered = keys.map { $0.lowercased() }
+    for d in collectDicts(value) {
+        for (k, v) in d where lowered.contains(k.lowercased()) {
+            if !v.text.isEmpty { return v }
+        }
+    }
+    return nil
+}
+
+func deepStr(_ value: JSONValue, _ keys: [String]) -> String {
+    deepField(value, keys)?.text ?? ""
+}
+
+func classifyOrderCategory(_ d: JSONValue, isDelivery: Bool, storeName: String) -> String {
+    let channelKeys = ["beTypeName", "businessTypeName", "businessName", "channelName",
+                       "orderChannelName", "orderChannel", "orderSourceName", "orderSource",
+                       "sourceName", "storeTypeName", "shopTypeName", "serviceTypeName",
+                       "orderTypeName", "categoryName", "typeName", "beName", "brandName",
+                       "subBrandName", "brand", "channel", "takeWayName"]
+    var texts = [storeName]
+    for dict in collectDicts(d) {
+        for (k, v) in dict where channelKeys.contains(where: { $0.lowercased() == k.lowercased() }) {
+            if !v.text.isEmpty { texts.append(v.text) }
+        }
+        if let tw = dict["takeWay"]?.dict {
+            for v in tw.values where !v.text.isEmpty { texts.append(v.text) }
+        }
+    }
+    let joined = texts.joined(separator: " ")
+    let lower = joined.lowercased()
+    if joined.contains("麦咖啡") || lower.contains("mccafe") || lower.contains("mccafé") { return "麦咖啡" }
+    if joined.contains("甜品站") { return "甜品站" }
+    if joined.contains("得来速") || lower.contains("drive-thru") || lower.contains("drivethru") || lower.contains("drive thru") { return "得来速" }
+    if isDelivery || joined.contains("麦乐送") { return "麦乐送" }
+    return "到店取餐"
+}
+
 func parseOrder(_ item: JSONValue) -> OrderInfo {
     let d = item.dict["data"] ?? item
     let orderType = d.field(["orderType"])?.number
@@ -160,7 +214,9 @@ func parseOrder(_ item: JSONValue) -> OrderInfo {
         isDelivery: orderType == 2 || beType == 2,
         deliveryStatus: (orderType == 2 || beType == 2) ? parseDeliveryStatus(d, fallback: status) : "",
         amount: d.field(["realTotalAmount", "payAmount", "totalAmount", "amount"])?.number,
-        products: parseOrderProducts(d)
+        products: parseOrderProducts(d),
+        category: classifyOrderCategory(d, isDelivery: orderType == 2 || beType == 2,
+                                        storeName: d.str(["storeName", "restaurantName", "name"]))
     )
 }
 
@@ -178,7 +234,7 @@ struct MallOrderInfo {
 func mallMergedDict(_ item: JSONValue) -> [String: JSONValue] {
     var d = (item.dict["data"] ?? item).dict
     if let arr = d["data"]?.list, let first = arr.first { d = first.dict }
-    for key in ["order", "orderInfo", "mallOrder", "detail"] {
+    for key in ["order", "orderInfo", "mallOrder", "detail", "orderDetail", "mallOrderDetail", "result", "info"] {
         if let inner = d[key]?.dict {
             for (k, v) in inner where d[k] == nil { d[k] = v }
         }
@@ -202,60 +258,122 @@ func extractMallOrderItems(_ r: JSONValue) -> [JSONValue] {
     return findArrays(r).max(by: { $0.count < $1.count }) ?? []
 }
 
+let mallNameKeys = ["spuName", "productName", "goodsName", "skuName", "itemName",
+                    "commodityName", "wareName", "couponName", "voucherName",
+                    "exchangeName", "prizeName", "giftName", "rightsName", "benefitName",
+                    "title", "name"]
+
+func mallProductFromItem(_ item: JSONValue) -> OrderProduct? {
+    var name = item.str(mallNameKeys)
+    if name.isEmpty { name = deepStr(item, mallNameKeys) }
+    guard !name.isEmpty else { return nil }
+    var lines: [String] = []
+    let spec = item.str(["specName", "skuSpec", "spec", "specification", "attrName",
+                         "skuAttr", "propertyName", "variantName"])
+    if !spec.isEmpty && spec != name { lines.append(spec) }
+    if let pts = item.field(["point", "points", "payPoint", "exchangePoint",
+                             "usedPoint", "deductPoint", "totalPoint"])?.number, pts > 0 {
+        lines.append("\(pointsText(pts))积分")
+    }
+    return OrderProduct(
+        name: name,
+        code: item.str(["spuId", "skuId", "productCode", "code", "goodsId", "itemId"]),
+        quantity: max(1, Int(item.field(["quantity", "count", "num", "buyCount",
+                                         "exchangeCount", "itemCount", "qty"])?.number ?? 1)),
+        price: item.field(["extTradePrice", "payAmount", "realPrice", "price",
+                           "amount", "cashAmount", "tradePrice", "salePrice"])?.number,
+        image: findImageURL(item),
+        comboLines: lines
+    )
+}
+
 func parseMallProducts(_ d: [String: JSONValue]) -> [OrderProduct] {
+    let root = JSONValue.object(d)
     var list: [JSONValue] = []
     for key in ["orderItemList", "orderItems", "itemList", "items", "productList",
-                "goodsList", "skuList", "orderProductList", "detailList", "orderDetailList"] {
+                "goodsList", "skuList", "orderProductList", "detailList", "orderDetailList",
+                "orderItemDTOList", "itemDTOList", "goods", "products", "skuInfoList",
+                "exchangeItemList", "couponList", "voucherList", "rightsList",
+                "benefitList", "subOrderList", "children", "details"] {
         if let a = d[key]?.list, !a.isEmpty { list = a; break }
     }
-    if list.isEmpty, let single = d["orderItem"] { list = [single] }
     if list.isEmpty {
-        let name = JSONValue.object(d).str(["spuName", "productName", "goodsName", "skuName", "title"])
-        if !name.isEmpty { list = [.object(d)] }
-    }
-    return list.compactMap { item in
-        let name = item.str(["spuName", "productName", "goodsName", "skuName", "name", "title"])
-        guard !name.isEmpty else { return nil }
-        var lines: [String] = []
-        let spec = item.str(["specName", "skuSpec", "spec", "specification", "attrName"])
-        if !spec.isEmpty && spec != name { lines.append(spec) }
-        if let pts = item.field(["point", "points", "payPoint", "exchangePoint"])?.number, pts > 0 {
-            lines.append("\(pointsText(pts))积分")
+        // 详情结构未知时，在整棵树里找带商品名的对象数组
+        let arrays = findArrays(root).filter { arr in
+            arr.contains { item in !item.str(mallNameKeys).isEmpty }
         }
-        return OrderProduct(
-            name: name,
-            code: item.str(["spuId", "skuId", "productCode", "code"]),
-            quantity: Int(item.field(["quantity", "count", "num", "buyCount", "exchangeCount"])?.number ?? 1),
-            price: item.field(["extTradePrice", "payAmount", "realPrice", "price", "amount"])?.number,
-            image: findImageURL(item),
-            comboLines: lines
-        )
+        if let best = arrays.max(by: { $0.count < $1.count }) { list = best }
     }
+    if list.isEmpty, let single = d["orderItem"] ?? d["item"] ?? d["goodsInfo"] { list = [single] }
+    var products = list.compactMap(mallProductFromItem)
+    if products.isEmpty {
+        // 订单本身带商品名/标题时兜底成一件商品
+        let name = root.str(mallNameKeys + ["orderTitle", "subject", "description", "remark"])
+        let deepName = name.isEmpty ? deepStr(root, mallNameKeys) : name
+        if !deepName.isEmpty, let one = mallProductFromItem(.object(["name": .string(deepName)])) {
+            products = [OrderProduct(name: one.name, code: one.code, quantity: one.quantity,
+                                     price: root.field(["payAmount", "realTotalAmount", "totalAmount",
+                                                        "cashAmount", "extTradePrice", "amount"])?.number,
+                                     image: findImageURL(root), comboLines: one.comboLines)]
+        }
+    }
+    return products
 }
 
 func pointsText(_ v: Double) -> String {
     v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v)
 }
 
+func formatMallTime(_ raw: String) -> String {
+    let t = raw.trimmingCharacters(in: .whitespaces)
+    if let n = Double(t), n > 1_000_000_000 {
+        let date = Date(timeIntervalSince1970: n > 10_000_000_000 ? n / 1000 : n)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: date)
+    }
+    return t
+}
+
 func parseMallOrder(_ item: JSONValue) -> MallOrderInfo {
     let d = mallMergedDict(item)
     let v = JSONValue.object(d)
     var status = v.str(["statusText", "orderStatusText", "statusName", "orderStatusName",
-                        "orderItemStatusText", "stateText"])
+                        "orderItemStatusText", "stateText", "orderStateText", "displayStatus"])
+    if status.isEmpty { status = deepStr(item, ["statusText", "orderStatusText", "statusName",
+                                                "orderStatusName", "stateText"]) }
     if status.isEmpty {
         let raw = v.str(["orderStatus", "status", "state"])
         if Double(raw) == nil { status = raw }
     }
+    var orderId = v.str(["orderId", "orderNo", "mallOrderId", "tradeNo", "orderCode",
+                         "orderSn", "bizOrderId", "parentOrderId", "subOrderId", "tradeId"])
+    if orderId.isEmpty {
+        orderId = deepStr(item, ["orderId", "orderNo", "mallOrderId", "tradeNo",
+                                 "orderCode", "orderSn", "bizOrderId", "tradeId"])
+    }
+    if orderId.isEmpty { orderId = v.str(["id"]) }
+    var createTime = v.str(["createTime", "orderTime", "createDate", "payTime",
+                            "tradeTime", "gmtCreate", "createdAt", "exchangeTime",
+                            "createTimestamp", "orderTimestamp", "time"])
+    if createTime.isEmpty {
+        createTime = deepStr(item, ["createTime", "orderTime", "createDate", "payTime",
+                                    "tradeTime", "gmtCreate", "createdAt", "exchangeTime"])
+    }
     return MallOrderInfo(
         raw: item,
-        orderId: v.str(["orderId", "orderNo", "mallOrderId", "tradeNo", "id"]),
+        orderId: orderId,
         status: status,
-        createTime: v.str(["createTime", "orderTime", "createDate", "payTime",
-                           "tradeTime", "gmtCreate", "createdAt", "exchangeTime"]),
+        createTime: formatMallTime(createTime),
         points: v.field(["totalPoint", "payPoint", "usedPoint", "deductPoint",
-                         "exchangePoint", "totalPoints", "point", "points"])?.number,
+                         "exchangePoint", "totalPoints", "point", "points",
+                         "costPoint", "consumePoint"])?.number
+            ?? deepField(item, ["totalPoint", "payPoint", "usedPoint", "deductPoint"])?.number,
         amount: v.field(["payAmount", "realTotalAmount", "totalAmount", "cashAmount",
-                         "extTradePrice", "amount"])?.number,
+                         "extTradePrice", "amount", "tradeAmount", "paidAmount",
+                         "orderAmount", "money"])?.number
+            ?? deepField(item, ["payAmount", "realTotalAmount", "cashAmount", "paidAmount"])?.number,
         products: parseMallProducts(d)
     )
 }
@@ -321,15 +439,17 @@ struct ProductImageView: View {
 struct OrdersView: View {
     @EnvironmentObject var store: AppStore
     @State private var tab = 0
+    @State private var categoryFilter: String?
 
     var orders: [OrderInfo] { store.orders.map(parseOrder) }
     var mallOrders: [MallOrderInfo] { store.mallOrders.map(parseMallOrder) }
     var entries: [OrderEntry] {
+        let base: [OrderEntry]
         switch tab {
-        case 1: return orders.map(OrderEntry.meal)
-        case 2: return mallOrders.map(OrderEntry.mall)
+        case 1: base = orders.map(OrderEntry.meal)
+        case 2: base = mallOrders.map(OrderEntry.mall)
         default:
-            return (orders.map(OrderEntry.meal) + mallOrders.map(OrderEntry.mall))
+            base = (orders.map(OrderEntry.meal) + mallOrders.map(OrderEntry.mall))
                 .enumerated()
                 .sorted { a, b in
                     a.element.timeValue != b.element.timeValue
@@ -337,6 +457,11 @@ struct OrdersView: View {
                         : a.offset < b.offset
                 }
                 .map { $0.element }
+        }
+        guard let categoryFilter else { return base }
+        return base.filter { entry in
+            if case .meal(let o) = entry { return o.category == categoryFilter }
+            return false
         }
     }
 
@@ -361,8 +486,31 @@ struct OrdersView: View {
                 }
                 .padding(.horizontal)
 
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(["到店取餐", "麦乐送", "麦咖啡", "甜品站", "得来速"], id: \.self) { name in
+                            Button {
+                                categoryFilter = categoryFilter == name ? nil : name
+                            } label: {
+                                Text(name)
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 14).padding(.vertical, 7)
+                                    .background(categoryFilter == name ? Color.yellow : Color.white)
+                                    .foregroundStyle(.primary)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(categoryFilter == name ? Color.yellow : Color.gray.opacity(0.35))
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+
                 if entries.isEmpty {
-                    Text(tab == 2 ? "暂无商城订单，点右上角刷新" : "暂无订单，点右上角刷新")
+                    Text(categoryFilter != nil ? "已加载订单里没有这类，滑到底加载更多或取消筛选" : (tab == 2 ? "暂无商城订单，点右上角刷新" : "暂无订单，点右上角刷新"))
                         .foregroundStyle(.secondary)
                         .padding(.top, 60)
                 } else {
@@ -862,14 +1010,15 @@ struct MallOrderDetailView: View {
     }
 
     var infoRows: [(String, String)] {
-        let d = JSONValue.object(mallMergedDict(detail ?? order.raw))
+        let src = detail ?? order.raw
         let fields: [(String, String)] = [
             ("下单时间", parsed.createTime),
             ("订单号", parsed.orderId),
-            ("支付方式", d.str(["payTypeName", "payMethodName", "paymentName", "payChannelName"])),
-            ("收货地址", d.str(["address", "receiverAddress", "deliveryAddress"])),
-            ("收货人", d.str(["receiverName", "consignee", "contactName"])),
-            ("物流单号", d.str(["expressNo", "trackingNo", "logisticsNo", "waybillNo"]))
+            ("订单状态", parsed.status),
+            ("支付方式", deepStr(src, ["payTypeName", "payMethodName", "paymentName", "payChannelName"])),
+            ("收货地址", deepStr(src, ["receiverAddress", "deliveryAddress", "address", "detailAddress"])),
+            ("收货人", deepStr(src, ["receiverName", "consignee", "contactName"])),
+            ("物流单号", deepStr(src, ["expressNo", "trackingNo", "logisticsNo", "waybillNo"]))
         ]
         return fields.filter { !$0.1.isEmpty }
     }
@@ -957,9 +1106,17 @@ struct MallOrderDetailView: View {
         .task {
             guard !order.orderId.isEmpty, detail == nil else { return }
             loading = true
-            detail = try? await store.client.callTool(token: store.token, name: "mall-order-detail", arguments: [
-                "orderId": .string(order.orderId)
-            ])
+            for key in ["orderId", "id", "tradeNo", "orderNo"] {
+                if let r = try? await store.client.callTool(token: store.token, name: "mall-order-detail", arguments: [
+                    key: .string(order.orderId)
+                ]) {
+                    detail = r
+                    let p = parseMallOrder(r)
+                    if !p.products.isEmpty || !p.createTime.isEmpty || p.amount != nil || p.points != nil {
+                        break
+                    }
+                }
+            }
             loading = false
         }
     }
