@@ -74,7 +74,7 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
     }
 }
 
-struct Meal: Identifiable {
+struct Meal: Identifiable, Codable {
     let id: String
     let code: String
     let name: String
@@ -85,7 +85,7 @@ struct Meal: Identifiable {
     var originalPrice: Double? = nil
 }
 
-struct CartItem: Identifiable {
+struct CartItem: Identifiable, Codable {
     let id: String
     let meal: Meal
     var quantity: Int
@@ -109,8 +109,12 @@ final class AppStore: ObservableObject {
     @Published var selectedStore: Store?
     @Published var meals: [Meal] = []
     @Published var categoryImages: [String: String] = [:]
-    @Published var pickupCartItems: [CartItem] = []
-    @Published var deliveryCartItems: [CartItem] = []
+    @Published var pickupCartItems: [CartItem] = [] {
+        didSet { Self.saveCart(pickupCartItems, key: "pickupCartCacheV1") }
+    }
+    @Published var deliveryCartItems: [CartItem] = [] {
+        didSet { Self.saveCart(deliveryCartItems, key: "deliveryCartCacheV1") }
+    }
     var cartItems: [CartItem] {
         get { isDelivery ? deliveryCartItems : pickupCartItems }
         set {
@@ -181,6 +185,22 @@ final class AppStore: ObservableObject {
 
     init() {
         token = UserDefaults.standard.string(forKey: "mcpToken") ?? ""
+        pickupCartItems = Self.cachedCart(key: "pickupCartCacheV1")
+        deliveryCartItems = Self.cachedCart(key: "deliveryCartCacheV1")
+    }
+
+    static func cachedCart(key: String) -> [CartItem] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let list = try? JSONDecoder().decode([CartItem].self, from: data) else { return [] }
+        return list.filter { $0.quantity > 0 }
+    }
+
+    static func saveCart(_ items: [CartItem], key: String) {
+        if items.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
     }
 
     static func cachedOrderHistory() -> [JSONValue] {
@@ -352,8 +372,10 @@ final class AppStore: ObservableObject {
                 errorText = "附近没找到餐厅，点右上角放大镜手动搜"
                 return false
             } else if autoSelect, let first = found.first {
+                if let previous = selectedStore, previous.id != first.id {
+                    cartItems = []
+                }
                 selectedStore = first
-                cartItems = []
                 loadMenu()
                 return true
             }
