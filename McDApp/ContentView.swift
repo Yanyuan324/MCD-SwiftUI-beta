@@ -110,6 +110,7 @@ final class AppStore: ObservableObject {
     @Published var orders: [JSONValue] = []
     @Published var mallOrders: [JSONValue] = []
     @Published var selectedTab = 0
+    @Published var showSettings = false
     @Published var isDelivery = false
     @Published var creatingOrder = false
     var lastOrderedFingerprint: String?
@@ -722,9 +723,6 @@ struct ContentView: View {
             MineView()
                 .tabItem { Label("我的", systemImage: "person") }
                 .tag(1)
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "gearshape") }
-                .tag(2)
         }
         .overlay {
             if store.busy && !(store.selectedTab == 0 && store.selectedStore == nil) {
@@ -769,8 +767,8 @@ struct OrderView: View {
                 } else if store.token.isEmpty {
                     VStack(spacing: 16) {
                         Image(systemName: "key").font(.largeTitle).foregroundStyle(.orange)
-                        Text("先去设置页填 MCP Token").font(.headline)
-                        Button("去设置") { store.selectedTab = 2 }
+                        Text("先去「我的」-「设置」填 MCP Token").font(.headline)
+                        Button("去设置") { store.selectedTab = 1; store.showSettings = true }
                             .buttonStyle(.borderedProminent).tint(.orange)
                     }
                 } else {
@@ -1521,9 +1519,17 @@ struct MineView: View {
                     } label: {
                         Label("地址管理", systemImage: "mappin.and.ellipse")
                     }
+                    NavigationLink {
+                        SettingsView()
+                    } label: {
+                        Label("设置", systemImage: "gearshape")
+                    }
                 }
             }
             .navigationTitle("我的")
+            .navigationDestination(isPresented: $store.showSettings) {
+                SettingsView()
+            }
             .toolbar {
                 Button("刷新") { store.loadMine() }
             }
@@ -1611,8 +1617,7 @@ struct SettingsView: View {
         }
     }
     var body: some View {
-        NavigationStack {
-            Form {
+        Form {
                 Section("MCP Token") {
                     HStack {
                         if showToken {
@@ -1666,7 +1671,6 @@ struct SettingsView: View {
                     refreshCache()
                 }
             }
-        }
     }
 }
 
