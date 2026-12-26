@@ -315,16 +315,33 @@ final class McdNativeWalletBridge: ObservableObject {
 
     private func performWalletPay(orderId: String, payId: String, expectedAmountCents: Int?, allowRefresh: Bool) async {
         guard let client else { return }
+        var resolvedPayId = payId
+        if resolvedPayId.isEmpty {
+            statusText = "正在从官方订单读取收银台编号…"
+            do {
+                resolvedPayId = try await client.resolvePayId(orderId: orderId)
+            } catch McdNativePayError.sessionExpired where allowRefresh {
+                if await refreshSession() {
+                    await performWalletPay(orderId: orderId, payId: payId, expectedAmountCents: expectedAmountCents, allowRefresh: false)
+                } else {
+                    statusText = loginStatus ?? "登录已过期，请重新登录"
+                }
+                return
+            } catch {
+                statusText = error.localizedDescription
+                return
+            }
+        }
         statusText = "正在核对订单、收银台和麦钱包余额…"
         do {
             let outcome = try await client.pay(
-                orderId: orderId, payId: payId, expectedAmountCents: expectedAmountCents
+                orderId: orderId, payId: resolvedPayId, expectedAmountCents: expectedAmountCents
             )
             showOutcome(outcome)
         } catch McdNativePayError.sessionExpired where allowRefresh {
             statusText = "登录已过期，正在刷新会话…"
             if await refreshSession() {
-                await performWalletPay(orderId: orderId, payId: payId, expectedAmountCents: expectedAmountCents, allowRefresh: false)
+                await performWalletPay(orderId: orderId, payId: resolvedPayId, expectedAmountCents: expectedAmountCents, allowRefresh: false)
             } else {
                 statusText = loginStatus ?? "登录已过期，请重新登录"
             }
@@ -369,14 +386,31 @@ final class McdNativeWalletBridge: ObservableObject {
 
     private func performExternal(orderId: String, payId: String, allowRefresh: Bool) async {
         guard let client else { return }
+        var resolvedPayId = payId
+        if resolvedPayId.isEmpty {
+            statusText = "正在从官方订单读取收银台编号…"
+            do {
+                resolvedPayId = try await client.resolvePayId(orderId: orderId)
+            } catch McdNativePayError.sessionExpired where allowRefresh {
+                if await refreshSession() {
+                    await performExternal(orderId: orderId, payId: payId, allowRefresh: false)
+                } else {
+                    statusText = loginStatus ?? "登录已过期，请重新登录"
+                }
+                return
+            } catch {
+                statusText = error.localizedDescription
+                return
+            }
+        }
         statusText = "正在向官方收银台准备支付宝订单…"
         do {
             let instruction = try await client.beginExternalPayment(
-                orderId: orderId, payId: payId, channel: .alipay
+                orderId: orderId, payId: resolvedPayId, channel: .alipay
             )
             switch instruction {
             case .alipay(let payload):
-                pendingExternalOrder = (orderId, payId)
+                pendingExternalOrder = (orderId, resolvedPayId)
                 statusText = "正在打开支付宝，请在支付宝中确认付款…"
                 McdAlipayLauncher.pay(orderInfo: payload.orderInfo)
             case .wechat:
@@ -391,7 +425,7 @@ final class McdNativeWalletBridge: ObservableObject {
         } catch McdNativePayError.sessionExpired where allowRefresh {
             statusText = "登录已过期，正在刷新会话…"
             if await refreshSession() {
-                await performExternal(orderId: orderId, payId: payId, allowRefresh: false)
+                await performExternal(orderId: orderId, payId: resolvedPayId, allowRefresh: false)
             } else {
                 statusText = loginStatus ?? "登录已过期，请重新登录"
             }
