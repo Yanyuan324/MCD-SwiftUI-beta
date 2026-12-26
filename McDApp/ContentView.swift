@@ -2812,6 +2812,7 @@ struct SettingsView: View {
     @State private var validatingToken = false
     @State private var tokenHint: String?
     @AppStorage("hideMascot") private var hideMascot = false
+    @AppStorage("couponBigCard") private var couponBigCard = true
     @AppStorage("autoClaimCoupons") private var autoClaimCoupons = true
     @AppStorage("autoClaimTip") private var autoClaimTip = true
     @State private var claimingCoupons = false
@@ -2977,6 +2978,7 @@ struct SettingsView: View {
                 }
                 Section("显示") {
                     Toggle("关闭看板娘显示", isOn: $hideMascot)
+                    Toggle("优惠券大卡片显示", isOn: $couponBigCard)
                 }
                 Section("领券助手") {
                     Toggle("打开 App 自动领券", isOn: $autoClaimCoupons)
