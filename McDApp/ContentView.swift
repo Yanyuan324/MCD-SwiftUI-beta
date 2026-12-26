@@ -3680,6 +3680,7 @@ struct TokenSetupView: View {
     @State private var showToken = true
     @State private var validating = false
     @State private var errorText: String?
+    @State private var showMcpLogin = false
 
     private var trimmed: String {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3729,10 +3730,15 @@ struct TokenSetupView: View {
                     Text("首次使用先填 Token，填好才能正常使用。")
                 }
                 Section {
-                    Text("1. 打开 [open.mcd.cn/mcp](https://open.mcd.cn/mcp)")
-                    Text("2. 登录你的麦当劳账号")
-                    Text("3. 进控制台，点激活申请")
-                    Text("4. 复制 Token，粘贴到上面输入框")
+                    Button {
+                        showMcpLogin = true
+                    } label: {
+                        Label("微信扫码登录获取 Token", systemImage: "qrcode.viewfinder")
+                    }
+                    Text("1. 点上面按钮，自动提取二维码跳微信登录")
+                    Text("2. 微信里点同意登录，回来进控制台")
+                    Text("3. 点激活申请，复制 Token")
+                    Text("4. 粘贴到上面输入框")
                 } header: {
                     Text("怎么获取 Token")
                 } footer: {
@@ -3740,6 +3746,9 @@ struct TokenSetupView: View {
                 }
             }
             .navigationTitle("欢迎使用麦当当")
+            .sheet(isPresented: $showMcpLogin) {
+                McpLoginView()
+            }
         }
     }
 }
@@ -6708,6 +6717,7 @@ struct SettingsView: View {
     @State private var claimingCoupons = false
     @State private var claimResultText: String?
     @State private var qqHint: String?
+    @State private var showMcpLogin = false
 
     var body: some View {
         Form {
@@ -6748,6 +6758,11 @@ struct SettingsView: View {
                         }
                     }
                     .disabled(validatingToken || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button {
+                        showMcpLogin = true
+                    } label: {
+                        Label("微信扫码登录获取 Token", systemImage: "qrcode.viewfinder")
+                    }
                     if let tokenHint {
                         Text(tokenHint).font(.caption)
                             .foregroundStyle(tokenHint.hasPrefix("验证通过") ? Color.secondary : Color.red)
@@ -6815,6 +6830,9 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .sheet(isPresented: $showMcpLogin) {
+                McpLoginView()
+            }
             .alert("领券结果", isPresented: Binding(
                 get: { claimResultText != nil },
                 set: { if !$0 { claimResultText = nil } }
