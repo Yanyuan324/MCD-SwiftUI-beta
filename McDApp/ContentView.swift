@@ -61,6 +61,20 @@ struct Store: Identifiable {
     var periodOptions: [StorePeriodOption] = []
     var reservation: Bool = false
     var isFavorite: Bool = false
+    // MCP businessStatus/businessStartTime/businessEndTime：不是所有餐厅都 24 小时营业
+    var businessStatus: Bool? = nil
+    var businessStartTime: String = ""
+    var businessEndTime: String = ""
+    var isOpen: Bool { businessStatus ?? true }
+    var businessHoursText: String {
+        if businessStartTime.isEmpty && businessEndTime.isEmpty { return "" }
+        return "\(businessStartTime)-\(businessEndTime)"
+    }
+    var businessStatusText: String {
+        guard let businessStatus else { return "" }
+        if businessStatus { return businessHoursText.isEmpty ? "营业中" : "营业中 \(businessHoursText)" }
+        return businessHoursText.isEmpty ? "暂不营业" : "暂不营业 \(businessHoursText)"
+    }
     var distanceText: String {
         guard let d = distance, d > 0 else { return "" }
         return d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000)
@@ -1006,7 +1020,10 @@ final class AppStore: ObservableObject {
                             date: option.str(["date"]), text: text,
                             today: option.dict["today"]?.text == "是")
                     },
-                    reservation: item.dict["reservation"]?.text == "是"
+                    reservation: item.dict["reservation"]?.text == "是",
+                    businessStatus: item.dict["businessStatus"].map { $0.text == "是" || $0.text == "true" || $0.text == "1" },
+                    businessStartTime: item.str(["businessStartTime"]),
+                    businessEndTime: item.str(["businessEndTime"])
                 ))
             }
         }
@@ -1081,7 +1098,7 @@ final class AppStore: ObservableObject {
             if found.isEmpty {
                 errorText = "附近没找到餐厅，点右上角放大镜手动搜"
                 return false
-            } else if autoSelect, let first = found.first {
+            } else if autoSelect, let first = found.first(where: { $0.isOpen }) ?? found.first {
                 if let previous = selectedStore, previous.id != first.id {
                     cartItems = []
                 }
@@ -4112,6 +4129,10 @@ struct StorePickerView: View {
                                         if !s.distanceText.isEmpty {
                                             Text(s.distanceText).font(.caption).foregroundStyle(.orange)
                                         }
+                                        if !s.businessStatusText.isEmpty {
+                                            Text(s.businessStatusText).font(.caption.bold())
+                                                .foregroundStyle(s.isOpen ? .green : .red)
+                                        }
                                     }
                                     Spacer()
                                     if store.selectedStore?.id == s.id {
@@ -4170,6 +4191,10 @@ struct SearchStoresView: View {
                                     }
                                     if !s.distanceText.isEmpty {
                                         Text(s.distanceText).font(.caption).foregroundStyle(.orange)
+                                    }
+                                    if !s.businessStatusText.isEmpty {
+                                        Text(s.businessStatusText).font(.caption.bold())
+                                            .foregroundStyle(s.isOpen ? .green : .red)
                                     }
                                 }
                                 Spacer()
@@ -4681,6 +4706,11 @@ struct MenuView: View {
                             Text(d).font(.caption).foregroundStyle(.orange)
                                 .lineLimit(1)
                         }
+                        if let status = store.selectedStore?.businessStatusText, !status.isEmpty {
+                            Text(status).font(.caption.bold())
+                                .foregroundStyle(store.selectedStore?.isOpen == false ? .red : .green)
+                                .lineLimit(1)
+                        }
                         if let reservation = store.reservationDate {
                             let window = store.reservationWindows().first {
                                 $0.start <= reservation && reservation <= $0.end
@@ -4759,6 +4789,21 @@ struct MenuView: View {
                 }
                 .padding(.horizontal)
                 .padding(.bottom, 8)
+            }
+            if let selected = store.selectedStore, !selected.isOpen, store.reservationDate == nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.exclamationmark").foregroundStyle(.red)
+                    Text("这家餐厅暂不营业\(selected.businessHoursText.isEmpty ? "" : "，营业时间 \(selected.businessHoursText)")。可以先看菜单，预约或换一家再下单。")
+                        .font(.caption).lineLimit(2)
+                    Spacer(minLength: 4)
+                    if selected.reservation || !store.reservationWindows().isEmpty {
+                        Button("去预约") { showReservation = true }
+                            .font(.caption.bold())
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.10))
             }
             if let menuError = store.menuLoadError {
                 HStack(spacing: 8) {
@@ -5141,7 +5186,7 @@ struct MenuView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(Design.brandYellow)
                         .foregroundStyle(.black)
-                        .disabled(store.cartCount == 0 || store.cartHasMissingPrice || store.menuLoadError != nil)
+                        .disabled(store.cartCount == 0 || store.cartHasMissingPrice || store.menuLoadError != nil || (store.selectedStore?.isOpen == false && store.reservationDate == nil))
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 10)
