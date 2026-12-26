@@ -382,34 +382,35 @@ struct OrdersView: View {
                         .foregroundStyle(.secondary)
                         .padding(.top, 60)
                 } else {
-                    ForEach(Array(orders.enumerated()), id: \.offset) { _, order in
+                    ForEach(Array(orders.enumerated()), id: \.offset) { index, order in
                         NavigationLink {
                             OrderDetailView(order: order)
                         } label: {
                             orderCard(order)
                         }
                         .buttonStyle(.plain)
+                        .onAppear {
+                            if index >= orders.count - 3,
+                               LoginMode.enabled(LoginMode.ordersKey),
+                               wallet.configured, wallet.cloudOrderHasNext,
+                               !wallet.cloudOrderLoading {
+                                store.loadMoreCloudOrders()
+                            }
+                        }
                     }
                 }
                 if LoginMode.enabled(LoginMode.ordersKey) && wallet.configured && wallet.cloudOrderHasNext {
-                    Button {
-                        store.loadMoreCloudOrders()
-                    } label: {
-                        HStack {
-                            if wallet.cloudOrderLoading { ProgressView() }
-                            Text(wallet.cloudOrderLoading ? "加载中…" : "加载更早订单")
-                        }
-                        .font(.subheadline)
-                        .padding(.horizontal, 18).padding(.vertical, 9)
-                        .background(Design.brandYellow)
-                        .foregroundStyle(.black)
-                        .clipShape(Capsule())
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("加载更早订单…").font(.subheadline).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(wallet.cloudOrderLoading)
+                    .padding(.vertical, 10)
+                    .onAppear {
+                        if !wallet.cloudOrderLoading { store.loadMoreCloudOrders() }
+                    }
                 }
                 Text(LoginMode.enabled(LoginMode.ordersKey) && wallet.configured && wallet.cloudOrderLoaded
-                     ? "云端订单显示最近一年，点上方按钮继续加载更早的"
+                     ? "云端订单显示最近一年，往下滑自动加载更早的"
                      : "官方限制只能获取最近十单，更早的是本地快照，靠本地记录慢慢攒")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
