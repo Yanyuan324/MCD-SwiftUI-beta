@@ -130,6 +130,19 @@ final class AppStore: ObservableObject {
     @Published var orders: [JSONValue] = AppStore.cachedOrderHistory()
 
     @Published var selectedTab = 0
+    @Published var mineResetToken = 0
+    var lastMineTabTapAt: Date?
+    func noteTabTap(_ tab: Int) {
+        guard tab == 1 else { lastMineTabTapAt = nil; return }
+        let now = Date()
+        if let last = lastMineTabTapAt, now.timeIntervalSince(last) < 0.45 {
+            lastMineTabTapAt = nil
+            showSettings = false
+            mineResetToken += 1
+        } else {
+            lastMineTabTapAt = now
+        }
+    }
     @Published var showSettings = false
     @Published var isDelivery = false
     @Published var creatingOrder = false
@@ -1365,11 +1378,18 @@ struct ContentView: View {
         } catch {}
     }
     var body: some View {
-        TabView(selection: $store.selectedTab) {
+        TabView(selection: Binding(
+            get: { store.selectedTab },
+            set: { newValue in
+                store.noteTabTap(newValue)
+                store.selectedTab = newValue
+            }
+        )) {
             OrderView()
                 .tabItem { Label("点餐", systemImage: "bag") }
                 .tag(0)
             MineView()
+                .id(store.mineResetToken)
                 .tabItem { Label("我的", systemImage: "person") }
                 .tag(1)
         }
