@@ -5447,129 +5447,362 @@ struct ReservationView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     @State private var refreshing = false
+    @State private var reserveMode = false
+    @State private var selectedDay: Date?
+    @State private var selectedHour: Int?
+    @State private var selectedMinute: Int?
+    @State private var initialized = false
 
-    private var groupedWindows: [(String, [ReservationWindow])] {
-        var groups: [(String, [ReservationWindow])] = []
-        for window in store.reservationWindows() where !window.slots.isEmpty {
-            if let i = groups.firstIndex(where: { $0.0 == window.dateText }) {
-                groups[i].1.append(window)
-            } else {
-                groups.append((window.dateText, [window]))
+    // 官方滚轮是 5 分钟一格；候选时间仍只落在门店可预约窗口内
+    private var candidates: [Date] {
+        let cal = Calendar.current
+        let now = Date()
+        var out: [Date] = []
+        for window in store.reservationWindows() {
+            var t = window.start
+            let minute = cal.component(.minute, from: t)
+            let add = (5 - minute % 5) % 5
+            if add > 0 { t = cal.date(byAdding: .minute, value: add, to: t) ?? t }
+            while t <= window.end {
+                if t > now { out.append(t) }
+                guard let next = cal.date(byAdding: .minute, value: 5, to: t) else { break }
+                t = next
             }
         }
-        return groups
+        return Array(Set(out)).sorted()
     }
 
-    private func dateTitle(_ text: String) -> String {
+    private var days: [Date] {
+        let cal = Calendar.current
+        var seen: [Date] = []
+        for date in candidates {
+            let day = cal.startOfDay(for: date)
+            if !seen.contains(day) { seen.append(day) }
+        }
+        return seen
+    }
+
+    private func hours(on day: Date?) -> [Int] {
+        guard let day else { return [] }
+        let cal = Calendar.current
+        var seen: [Int] = []
+        for date in candidates where cal.isDate(date, inSameDayAs: day) {
+            let hour = cal.component(.hour, from: date)
+            if !seen.contains(hour) { seen.append(hour) }
+        }
+        return seen
+    }
+
+    private func minutes(on day: Date?, hour: Int?) -> [Int] {
+        guard let day, let hour else { return [] }
+        let cal = Calendar.current
+        var seen: [Int] = []
+        for date in candidates
+        where cal.isDate(date, inSameDayAs: day) && cal.component(.hour, from: date) == hour {
+            let minute = cal.component(.minute, from: date)
+            if !seen.contains(minute) { seen.append(minute) }
+        }
+        return seen
+    }
+
+    private var selectedDate: Date? {
+        guard let selectedDay, let selectedHour, let selectedMinute else { return nil }
+        let cal = Calendar.current
+        guard let date = cal.date(bySettingHour: selectedHour, minute: selectedMinute,
+                                  second: 0, of: selectedDay),
+              candidates.contains(date) else { return nil }
+        return date
+    }
+
+    private func syncSelection(preferring preferred: Date?) {
+        let cal = Calendar.current
+        if let preferred, candidates.contains(preferred) {
+            selectedDay = cal.startOfDay(for: preferred)
+            selectedHour = cal.component(.hour, from: preferred)
+            selectedMinute = cal.component(.minute, from: preferred)
+            return
+        }
+        if selectedDay == nil || !days.contains(selectedDay!) {
+            selectedDay = days.first
+        }
+        let hourOptions = hours(on: selectedDay)
+        if selectedHour == nil || !hourOptions.contains(selectedHour!) {
+            selectedHour = hourOptions.first
+        }
+        let minuteOptions = minutes(on: selectedDay, hour: selectedHour)
+        if selectedMinute == nil || !minuteOptions.contains(selectedMinute!) {
+            selectedMinute = minuteOptions.first
+        }
+    }
+
+    private func dayTitle(_ day: Date) -> String {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        guard let date = f.date(from: text) else { return text }
-        if Calendar.current.isDateInToday(date) { return "今天" }
-        if Calendar.current.isDateInTomorrow(date) { return "明天" }
-        let out = DateFormatter()
-        out.locale = Locale(identifier: "zh_CN")
-        out.dateFormat = "M月d日 EEEE"
-        return out.string(from: date)
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日"
+        return f.string(from: day)
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Button {
-                        store.setReservation(nil)
-                        dismiss()
-                    } label: {
-                        HStack(spacing: 10) {
-                            ZStack {
-                                Circle().fill(Color.yellow.opacity(0.35))
-                                    .frame(width: 32, height: 32)
-                                Image(systemName: "bolt.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.primary)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("立即").foregroundStyle(.primary)
-                                Text(store.isDelivery ? "尽快送达" : "尽快取餐")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if store.reservationDate == nil {
-                                Image(systemName: "checkmark").foregroundStyle(.orange)
+        VStack(spacing: 18) {
+            Text(store.isDelivery ? "请选择您的送达时间" : "请选择您的取餐时间")
+                .font(.title3.bold())
+                .padding(.top, 22)
+
+            HStack(spacing: 14) {
+                modeCard(reserve: false,
+                         title: store.isDelivery ? "立即送达" : "立即取餐",
+                         subtitle: store.isDelivery ? "尽快送到" : "现在到店取餐")
+                modeCard(reserve: true,
+                         title: store.isDelivery ? "预约送达" : "预约取餐",
+                         subtitle: store.isDelivery ? "预约送达时间" : "预约到店时间")
+            }
+            .padding(.horizontal, 18)
+
+            if reserveMode {
+                if candidates.isEmpty {
+                    HStack(spacing: 10) {
+                        if refreshing { ProgressView() }
+                        Text(refreshing ? "正在查可预约时间…"
+                             : "这家餐厅暂时没拿到可预约时间")
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(height: 216)
+                } else {
+                    HStack(spacing: 0) {
+                        Picker("日期", selection: Binding(
+                            get: { selectedDay ?? days.first ?? Date() },
+                            set: { selectedDay = $0; syncSelection(preferring: nil) })) {
+                            ForEach(days, id: \.self) { day in
+                                Text(dayTitle(day)).tag(day)
                             }
                         }
-                    }
-                }
-                if groupedWindows.isEmpty {
-                    Section {
-                        HStack(spacing: 10) {
-                            if refreshing { ProgressView() }
-                            Text(refreshing ? "正在查可预约时间…"
-                                 : "这家餐厅暂时没拿到可预约时间，先立即下单吧")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                ForEach(groupedWindows, id: \.0) { dateText, windows in
-                    Section(dateTitle(dateText)) {
-                        ForEach(windows) { window in
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: MealPeriod(
-                                        name: window.periodName,
-                                        start: window.start, end: window.end).icon)
-                                        .foregroundStyle(.orange)
-                                    Text(window.periodName).font(.headline)
-                                    Text("\(window.start.formatted(date: .omitted, time: .shortened))–\(window.end.formatted(date: .omitted, time: .shortened))")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                }
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)],
-                                          spacing: 8) {
-                                    ForEach(window.slots, id: \.self) { slot in
-                                        let selected = store.reservationDate == slot
-                                        Button {
-                                            store.setReservation(slot)
-                                            dismiss()
-                                        } label: {
-                                            Text(slot.formatted(date: .omitted, time: .shortened))
-                                                .font(.subheadline)
-                                                .monospacedDigit()
-                                                .foregroundStyle(selected ? .black : .primary)
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 9)
-                                                .background(selected ? Design.brandYellow
-                                                            : Color.gray.opacity(0.1))
-                                                .clipShape(Capsule())
-                                        }
-                                        .buttonStyle(PressScaleButtonStyle())
-                                    }
-                                }
+                        .pickerStyle(.wheel)
+                        .frame(maxWidth: .infinity)
+
+                        Picker("小时", selection: Binding(
+                            get: { selectedHour ?? hours(on: selectedDay).first ?? 0 },
+                            set: { selectedHour = $0; syncSelection(preferring: nil) })) {
+                            ForEach(hours(on: selectedDay), id: \.self) { hour in
+                                Text("\(hour)").monospacedDigit().tag(hour)
                             }
-                            .padding(.vertical, 4)
                         }
+                        .pickerStyle(.wheel)
+                        .frame(maxWidth: .infinity)
+
+                        Picker("分钟", selection: Binding(
+                            get: { selectedMinute ?? minutes(on: selectedDay, hour: selectedHour).first ?? 0 },
+                            set: { selectedMinute = $0 })) {
+                            ForEach(minutes(on: selectedDay, hour: selectedHour), id: \.self) { minute in
+                                Text(String(format: "%02d", minute)).monospacedDigit().tag(minute)
+                            }
+                        }
+                        .pickerStyle(.wheel)
+                        .frame(maxWidth: .infinity)
                     }
-                }
-                Section {
-                    Text("选好后菜单会按预约时间刷新，当前时段才有的餐品会移出购物车；结算和下单也按这个时间。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    .frame(height: 216)
+                    .padding(.horizontal, 18)
+                    .transition(.opacity)
                 }
             }
-            .navigationTitle(store.isDelivery ? "预约送达" : "预约取餐")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                Button("关闭") { dismiss() }
+
+            Spacer(minLength: 0)
+
+            Button {
+                if reserveMode {
+                    guard let date = selectedDate else { return }
+                    store.setReservation(date)
+                } else {
+                    store.setReservation(nil)
+                }
+                dismiss()
+            } label: {
+                Text("确定")
+                    .font(.headline)
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 56)
+                    .background(Design.brandYellow)
+                    .clipShape(Capsule())
             }
-            .task {
-                guard store.reservationWindows().isEmpty else { return }
-                refreshing = true
-                await store.refreshSelectedStorePeriodOptions()
-                refreshing = false
+            .disabled(reserveMode && selectedDate == nil)
+            .opacity(reserveMode && selectedDate == nil ? 0.45 : 1)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 22)
+        }
+        .background(Color(.systemBackground))
+        .presentationDetents([.height(reserveMode ? 560 : 300)])
+        .presentationDragIndicator(.visible)
+        .animation(.easeInOut(duration: 0.25), value: reserveMode)
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            reserveMode = store.reservationDate != nil
+            syncSelection(preferring: store.reservationDate)
+        }
+        .task {
+            guard store.reservationWindows().isEmpty else { return }
+            refreshing = true
+            await store.refreshSelectedStorePeriodOptions()
+            refreshing = false
+            syncSelection(preferring: store.reservationDate)
+        }
+    }
+
+    private func modeCard(reserve: Bool, title: String, subtitle: String) -> some View {
+        let selected = reserveMode == reserve
+        return Button {
+            withAnimation(.easeInOut(duration: 0.25)) { reserveMode = reserve }
+            if reserve { syncSelection(preferring: store.reservationDate) }
+        } label: {
+            HStack(spacing: 10) {
+                if reserve {
+                    ReservationBagClockIcon()
+                } else {
+                    ImmediateMealIcon()
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity)
+            .frame(height: 76)
+            .background(Color(.systemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10)
+                .stroke(selected ? Design.brandYellow : Color.gray.opacity(0.35),
+                        lineWidth: selected ? 2 : 1))
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.caption.bold())
+                        .foregroundStyle(.black)
+                        .frame(width: 26, height: 26)
+                        .background(Design.brandYellow)
+                        .clipShape(Circle())
+                        .offset(x: 8, y: -10)
+                }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+// 官方「立即取餐」图标：饮料杯 + 汉堡
+struct ImmediateMealIcon: View {
+    var body: some View {
+        ZStack {
+            // 饮料杯
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(Color.gray.opacity(0.35))
+                    .frame(width: 16, height: 3)
+                ZStack {
+                    Path { path in
+                        path.move(to: CGPoint(x: 1, y: 0))
+                        path.addLine(to: CGPoint(x: 15, y: 0))
+                        path.addLine(to: CGPoint(x: 13, y: 26))
+                        path.addLine(to: CGPoint(x: 3, y: 26))
+                        path.closeSubpath()
+                    }
+                    .fill(Color.white)
+                    .overlay(
+                        Path { path in
+                            path.move(to: CGPoint(x: 1, y: 0))
+                            path.addLine(to: CGPoint(x: 15, y: 0))
+                            path.addLine(to: CGPoint(x: 13, y: 26))
+                            path.addLine(to: CGPoint(x: 3, y: 26))
+                            path.closeSubpath()
+                        }
+                        .stroke(Color.gray.opacity(0.3), lineWidth: 1))
+                    Text("M")
+                        .font(.system(size: 11, weight: .heavy))
+                        .foregroundStyle(Design.brandYellow)
+                }
+                .frame(width: 16, height: 26)
+            }
+            .offset(x: -15, y: -2)
+            // 吸管
+            Rectangle()
+                .fill(Color.gray.opacity(0.5))
+                .frame(width: 2, height: 10)
+                .rotationEffect(.degrees(18))
+                .offset(x: -19, y: -18)
+            // 汉堡
+            VStack(spacing: 1.5) {
+                UnevenRoundedRectangle(topLeadingRadius: 11, bottomLeadingRadius: 2,
+                                       bottomTrailingRadius: 2, topTrailingRadius: 11)
+                    .fill(Color(red: 0.95, green: 0.62, blue: 0.25))
+                    .frame(width: 30, height: 11)
+                Capsule()
+                    .fill(Color(red: 0.45, green: 0.75, blue: 0.35))
+                    .frame(width: 32, height: 4)
+                Capsule()
+                    .fill(Color(red: 0.45, green: 0.25, blue: 0.12))
+                    .frame(width: 30, height: 5)
+                UnevenRoundedRectangle(topLeadingRadius: 2, bottomLeadingRadius: 8,
+                                       bottomTrailingRadius: 8, topTrailingRadius: 2)
+                    .fill(Color(red: 0.95, green: 0.68, blue: 0.32))
+                    .frame(width: 30, height: 7)
+            }
+            .offset(x: 9, y: 4)
+        }
+        .frame(width: 52, height: 42)
+    }
+}
+
+// 官方「预约取餐」图标：餐袋 + 时钟
+struct ReservationBagClockIcon: View {
+    var body: some View {
+        ZStack {
+            // 餐袋
+            ZStack {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color(red: 0.82, green: 0.68, blue: 0.52))
+                VStack(spacing: 0) {
+                    Spacer()
+                    Rectangle()
+                        .fill(Color.red)
+                        .frame(height: 6)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 3))
+                Text("M")
+                    .font(.system(size: 20, weight: .heavy))
+                    .foregroundStyle(Design.brandYellow)
+                    .offset(y: -2)
+            }
+            .frame(width: 30, height: 36)
+            .offset(x: -7)
+            // 时钟
+            ZStack {
+                Circle()
+                    .fill(Color.white)
+                    .overlay(Circle().stroke(Design.brandYellow, lineWidth: 3))
+                Path { path in
+                    path.move(to: CGPoint(x: 12, y: 12))
+                    path.addLine(to: CGPoint(x: 12, y: 5))
+                    path.move(to: CGPoint(x: 12, y: 12))
+                    path.addLine(to: CGPoint(x: 17, y: 14))
+                }
+                .stroke(Color.red, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 3, height: 3)
+            }
+            .frame(width: 24, height: 24)
+            .offset(x: 13, y: 10)
+        }
+        .frame(width: 52, height: 42)
     }
 }
 
