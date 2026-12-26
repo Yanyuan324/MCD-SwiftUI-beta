@@ -48,21 +48,21 @@ struct LoginModeView: View {
 
             Section {
                 Toggle("云端订单", isOn: $cloudOrders)
-                    .onChange(of: cloudOrders) { _, on in if !on { clearCloud() } }
+                    .onChange(of: cloudOrders) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("头像、昵称和积分", isOn: $cloudProfile)
-                    .onChange(of: cloudProfile) { _, on in if !on { clearCloud() } }
+                    .onChange(of: cloudProfile) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("收货地址", isOn: $cloudAddresses)
-                    .onChange(of: cloudAddresses) { _, on in if !on { clearCloud() } }
+                    .onChange(of: cloudAddresses) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("菜单补全", isOn: $cloudMenu)
-                    .onChange(of: cloudMenu) { _, on in if !on { clearCloud() } }
+                    .onChange(of: cloudMenu) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("优惠券", isOn: $cloudCoupons)
-                    .onChange(of: cloudCoupons) { _, on in if !on { clearCloud() } }
+                    .onChange(of: cloudCoupons) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("徽章", isOn: $cloudBadges)
-                    .onChange(of: cloudBadges) { _, on in if !on { clearCloud() } }
+                    .onChange(of: cloudBadges) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("收藏餐厅", isOn: $cloudFavorites)
-                    .onChange(of: cloudFavorites) { _, on in if !on { clearCloud() } }
+                    .onChange(of: cloudFavorites) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("麦钱包余额", isOn: $cloudWallet)
-                    .onChange(of: cloudWallet) { _, on in if !on { clearCloud() } }
+                    .onChange(of: cloudWallet) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
             } header: {
                 Text("读取登录数据")
             } footer: {
@@ -156,7 +156,7 @@ struct LoginModeView: View {
     private func clearCloud() {
         wallet.clearCloudData()
         store.loadOrders()
-        store.loadAddresses()
+        Task { await store.loadAddresses() }
         store.loadMenu()
         store.stores = store.stores.map { var s = $0; s.isFavorite = false; return s }
     }
