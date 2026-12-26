@@ -1429,6 +1429,7 @@ struct SettingsView: View {
     @State private var downloadedURL: URL?
     @State private var cacheText = "无"
     @State private var checking = false
+    @State private var showToken = true
 
     // 亲眼可见的验证：临时目录里更新包还剩多少
     func refreshCache() {
@@ -1482,7 +1483,22 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("MCP Token") {
-                    SecureField("粘贴你的 Token", text: $draft)
+                    HStack {
+                        if showToken {
+                            TextField("粘贴你的 Token", text: $draft)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        } else {
+                            SecureField("粘贴你的 Token", text: $draft)
+                        }
+                        Button {
+                            showToken.toggle()
+                        } label: {
+                            Image(systemName: showToken ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
                     Button("保存") { store.token = draft }
                     Text(store.token.isEmpty ? "还没保存 Token" : "已保存，存在手机本地")
                         .font(.caption).foregroundStyle(.secondary)
