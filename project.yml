@@ -35,4 +35,4 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
         GENERATE_INFOPLIST_FILE: YES
 
-# 麦当当 v1.0.4
+# 麦当当 v1.0.8
