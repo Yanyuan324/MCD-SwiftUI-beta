@@ -2771,7 +2771,8 @@ struct SearchMealsView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(meal.name)
                                     .font(.headline).foregroundStyle(.primary)
-                                    .lineLimit(2)
+                                    .lineLimit(1).truncationMode(.tail)
+                                    .minimumScaleFactor(0.8).allowsTightening(true)
                                 Text(meal.category)
                                     .font(.caption).foregroundStyle(.secondary)
                                 Spacer(minLength: 4)
@@ -2813,7 +2814,7 @@ struct SearchMealsView: View {
                                         Button { tapPlus(meal) } label: {
                                             if store.checkingSpecCodes.contains(meal.code) {
                                                 ProgressView()
-                                                    .frame(width: 56, height: 30)
+                                                    .frame(width: 68, height: 30)
                                             } else {
                                                 Text(store.mealSpecCache[meal.code] == false ? "加入" : "选规格")
                                                     .font(.subheadline).fontWeight(.medium)
@@ -2821,7 +2822,7 @@ struct SearchMealsView: View {
                                                     .fixedSize(horizontal: true, vertical: false)
                                                     .foregroundStyle(.black)
                                                     .padding(.horizontal, 12).padding(.vertical, 6)
-                                                    .frame(minWidth: 68)
+                                                    .frame(width: 68, height: 30)
                                             }
                                         }
                                         .background(Design.brandYellow)
@@ -3229,12 +3230,13 @@ struct MenuView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(meal.name)
                                     .font(.headline).foregroundStyle(.primary)
-                                    .lineLimit(2)
+                                    .lineLimit(1).truncationMode(.tail)
+                                    .minimumScaleFactor(0.8).allowsTightening(true)
                                 if !meal.tags.isEmpty {
                                     HStack(spacing: 6) {
                                         ForEach(meal.tags, id: \.self) { tag in
                                             Text(tag)
-                                                .font(.caption2)
+                                                .font(.caption2).lineLimit(1)
                                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.5)))
                                         }
@@ -3281,7 +3283,7 @@ struct MenuView: View {
                                         Button { tapPlus(meal) } label: {
                                             if store.checkingSpecCodes.contains(meal.code) {
                                                 ProgressView()
-                                                    .frame(width: 56, height: 30)
+                                                    .frame(width: 68, height: 30)
                                             } else {
                                                 Text(store.mealSpecCache[meal.code] == false ? "加入" : "选规格")
                                                     .font(.subheadline).fontWeight(.medium)
@@ -3289,7 +3291,7 @@ struct MenuView: View {
                                                     .fixedSize(horizontal: true, vertical: false)
                                                     .foregroundStyle(.black)
                                                     .padding(.horizontal, 12).padding(.vertical, 6)
-                                                    .frame(minWidth: 68)
+                                                    .frame(width: 68, height: 30)
                                             }
                                         }
                                         .background(Design.brandYellow)
