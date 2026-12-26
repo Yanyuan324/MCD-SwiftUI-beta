@@ -60,7 +60,6 @@ struct Store: Identifiable {
     // 门店接口 reservationTimeOptions：如「早餐(05:14至10:15),午餐(10:44至14:15)」，各店时间不同
     var periodOptions: [StorePeriodOption] = []
     var reservation: Bool = false
-    var isFavorite: Bool = false
     // MCP businessStatus/businessStartTime/businessEndTime：不是所有餐厅都 24 小时营业
     var businessStatus: Bool? = nil
     var businessStartTime: String = ""
@@ -1031,27 +1030,6 @@ final class AppStore: ObservableObject {
         return found.sorted { ($0.distance ?? .greatestFiniteMagnitude) < ($1.distance ?? .greatestFiniteMagnitude) }
     }
 
-    /// 登录模式收藏餐厅：官方收藏的店在选餐厅列表里排前面并标星，
-    /// 只标记 MCP 列表里已有的店，不拿云端数据直接下单。
-    func markFavoriteStores() {
-        guard LoginMode.enabled(LoginMode.favoritesKey) else { return }
-        Task {
-            let wallet = McdNativeWalletBridge.shared
-            await wallet.loadConfiguration()
-            guard wallet.configured else { return }
-            await wallet.loadCloudFavorites(
-                latitude: currentLocation?.coordinate.latitude,
-                longitude: currentLocation?.coordinate.longitude)
-            guard LoginMode.enabled(LoginMode.favoritesKey) else { return }
-            let codes = Set(wallet.cloudFavorites.filter { $0.beType == 1 }.map(\.storeCode))
-            stores = stores.map { store in
-                var copy = store
-                copy.isFavorite = codes.contains(store.storeCode)
-                return copy
-            }
-        }
-    }
-
     func searchStores(city: String, keyword: String) {
         run {
             var args: [String: JSONValue] = [
@@ -1062,7 +1040,6 @@ final class AppStore: ObservableObject {
             if !keyword.isEmpty { args["keyword"] = .string(keyword) }
             let r = try await self.client.callTool(token: self.token, name: "query-nearby-stores", arguments: args)
             self.stores = Self.parseStores(r)
-            self.markFavoriteStores()
             if self.stores.isEmpty { self.errorText = "没找到门店，换个城市或关键词试试" }
         }
     }
@@ -1095,7 +1072,6 @@ final class AppStore: ObservableObject {
                 }
             }
             stores = found
-            markFavoriteStores()
             if found.isEmpty {
                 errorText = "附近没找到餐厅，点右上角放大镜手动搜"
                 return false
@@ -4124,7 +4100,7 @@ struct StorePickerView: View {
                 }
                 if !store.stores.isEmpty {
                     Section("附近餐厅") {
-                        ForEach(store.stores.sorted { ($0.isFavorite ? 0 : 1) < ($1.isFavorite ? 0 : 1) }) { s in
+                        ForEach(store.stores) { s in
                             Button {
                                 store.notePickupStoreChanged(to: s.storeCode)
                                 store.selectedStore = s
@@ -4134,13 +4110,7 @@ struct StorePickerView: View {
                             } label: {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading) {
-                                        HStack(spacing: 4) {
-                                            Text(s.name).foregroundStyle(.primary)
-                                            if s.isFavorite {
-                                                Image(systemName: "star.fill")
-                                                    .font(.caption).foregroundStyle(.orange)
-                                            }
-                                        }
+                                        Text(s.name).foregroundStyle(.primary)
                                         if !s.address.isEmpty {
                                             Text(s.address).font(.caption).foregroundStyle(.secondary)
                                         }
@@ -4187,7 +4157,7 @@ struct SearchStoresView: View {
             }
             if !store.stores.isEmpty {
                 Section("餐厅") {
-                    ForEach(store.stores.sorted { ($0.isFavorite ? 0 : 1) < ($1.isFavorite ? 0 : 1) }) { s in
+                    ForEach(store.stores) { s in
                         Button {
                             store.notePickupStoreChanged(to: s.storeCode)
                             store.selectedStore = s
@@ -4197,13 +4167,7 @@ struct SearchStoresView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading) {
-                                    HStack(spacing: 4) {
-                                        Text(s.name).foregroundStyle(.primary)
-                                        if s.isFavorite {
-                                            Image(systemName: "star.fill")
-                                                .font(.caption).foregroundStyle(.orange)
-                                        }
-                                    }
+                                    Text(s.name).foregroundStyle(.primary)
                                     if !s.address.isEmpty {
                                         Text(s.address).font(.caption).foregroundStyle(.secondary)
                                     }
