@@ -600,6 +600,9 @@ struct MyCouponsView: View {
             do {
                 let r = try await store.client.callTool(token: store.token, name: "query-my-coupons", arguments: [:])
                 coupons = parse(r)
+                store.prefetchExactMealImages(coupons.filter { $0.image.isEmpty }.flatMap { coupon in
+                    coupon.productCodes.map { (code: $0, name: coupon.productNames.first ?? "") }
+                })
             } catch {
                 errorText = error.localizedDescription
             }
@@ -607,7 +610,9 @@ struct MyCouponsView: View {
     }
 
     func displayImage(_ c: MyCoupon) -> String {
-        c.image.isEmpty ? store.menuImage(forCoupon: c.name, desc: c.desc) : c.image
+        if !c.image.isEmpty { return c.image }
+        return store.couponPreviewImage(productCodes: c.productCodes, productNames: c.productNames,
+                                        name: c.name, desc: c.desc)
     }
 
     @ViewBuilder
@@ -898,7 +903,10 @@ struct CouponDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     let img = coupon.image.isEmpty
-                        ? store.menuImage(forCoupon: coupon.name, desc: coupon.desc) : coupon.image
+                        ? store.couponPreviewImage(productCodes: coupon.productCodes,
+                                                   productNames: coupon.productNames,
+                                                   name: coupon.name, desc: coupon.desc)
+                        : coupon.image
                     if !img.isEmpty {
                         HStack {
                             Spacer()
