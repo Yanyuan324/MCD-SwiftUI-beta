@@ -1684,6 +1684,7 @@ struct SettingsView: View {
     @State private var checking = false
     @State private var showToken = true
     @AppStorage("hideMascot") private var hideMascot = false
+    @State private var qqHint: String?
 
     // 亲眼可见的验证：临时目录里更新包还剩多少
     func refreshCache() {
@@ -1775,6 +1776,29 @@ struct SettingsView: View {
                 }
                 Section {
                     Text("作者：衍远").foregroundStyle(.secondary)
+                    Button {
+                        let qq = "31374019"
+                        let urls = [
+                            "mqqwpa://im/chat?chat_type=wpa&uin=\(qq)&version=1&src_type=web",
+                            "mqq://im/chat?chat_type=wpa&uin=\(qq)&version=1&src_type=web"
+                        ].compactMap(URL.init(string:))
+                        if let url = urls.first(where: { UIApplication.shared.canOpenURL($0) }) {
+                            UIApplication.shared.open(url)
+                        } else {
+                            UIPasteboard.general.string = qq
+                            qqHint = "没打开 QQ，号码已复制：\(qq)"
+                        }
+                    } label: {
+                        HStack {
+                            Text("QQ：31374019")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let qqHint {
+                        Text(qqHint).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             .navigationTitle("设置")
