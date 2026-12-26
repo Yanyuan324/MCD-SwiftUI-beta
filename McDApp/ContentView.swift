@@ -1372,8 +1372,6 @@ struct CartView: View {
                     }
                 }
                 Section {
-                    Button("算价") { store.calculate() }
-                        .disabled(store.cartItems.isEmpty)
                     Button {
                         store.createOrder()
                     } label: {
