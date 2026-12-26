@@ -259,6 +259,7 @@ struct MyCouponsView: View {
     @State private var errorText: String?
     @State private var expanded: Set<String> = []
     @State private var detailCoupon: MyCoupon?
+    @AppStorage("couponBigCard") private var couponBigCard = true
 
     var groups: [(key: String, items: [MyCoupon])] {
         let filtered = coupons
@@ -365,7 +366,93 @@ struct MyCouponsView: View {
         .contentShape(Rectangle())
     }
 
+    @ViewBuilder
+    func couponCard(_ c: MyCoupon, count: Int, isGroup: Bool, isExpanded: Bool) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            if !displayImage(c).isEmpty {
+                ProductImageView(image: displayImage(c), size: 108)
+            } else {
+                Image(systemName: "ticket.fill").font(.largeTitle).foregroundStyle(.orange)
+                    .frame(width: 108, height: 108)
+                    .background(Color.gray.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(c.name).font(.headline).lineLimit(2)
+                    if isGroup {
+                        Text("共\(count)张").font(.caption.bold())
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Color(red: 1, green: 0.78, blue: 0), in: Capsule())
+                    }
+                }
+                if !c.desc.isEmpty {
+                    Text(c.desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                if !c.usableTime.isEmpty {
+                    Text("可用时间：\(c.usableTime)").font(.caption).foregroundStyle(.secondary)
+                }
+                if !c.expireTime.isEmpty {
+                    Text("到期时间：\(c.expireTime)").font(.caption).foregroundStyle(.orange)
+                }
+                if !c.statusText.isEmpty && c.statusText != "请求成功" {
+                    Text(c.statusText).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                HStack {
+                    Spacer()
+                    if isGroup {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("去使用").font(.subheadline).fontWeight(.medium).foregroundStyle(.black)
+                            .padding(.horizontal, 14).padding(.vertical, 6)
+                            .background(Color.yellow, in: Capsule())
+                    }
+                }
+            }
+            .frame(minHeight: 108)
+        }
+        .padding(12)
+        .background(Color.white)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
+        .contentShape(Rectangle())
+    }
+
     var body: some View {
+        Group {
+        if couponBigCard {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if loading && coupons.isEmpty {
+                        HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }
+                    } else if coupons.isEmpty {
+                        Text("暂无优惠券").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(groups, id: \.key) { group in
+                            if group.items.count == 1, let c = group.items.first {
+                                couponCard(c, count: 1, isGroup: false, isExpanded: false)
+                                    .onTapGesture { detailCoupon = c }
+                            } else if let first = group.items.first {
+                                couponCard(first, count: group.items.count, isGroup: true, isExpanded: expanded.contains(group.key))
+                                    .onTapGesture {
+                                        if expanded.contains(group.key) { expanded.remove(group.key) } else { expanded.insert(group.key) }
+                                    }
+                                if expanded.contains(group.key) {
+                                    ForEach(Array(group.items.enumerated()), id: \.offset) { i, c in
+                                        couponCard(c, count: 1, isGroup: false, isExpanded: false)
+                                            .padding(.leading, 16)
+                                            .onTapGesture { detailCoupon = c }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+            }
+            .background(Color.gray.opacity(0.06))
+        } else {
         List {
             if loading && coupons.isEmpty {
                 HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }
@@ -399,6 +486,8 @@ struct MyCouponsView: View {
                     }
                 }
             }
+        }
+        }
         }
         .navigationTitle("我的优惠券")
         .navigationBarTitleDisplayMode(.inline)
