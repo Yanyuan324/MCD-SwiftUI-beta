@@ -2197,17 +2197,20 @@ struct MenuView: View {
                             }
                         }
                         .padding(.horizontal)
-                        .padding(.vertical, 12)
+                        .padding(.top, 10)
+                        .padding(.bottom, 4)
                         ScrollView {
                             VStack(spacing: 0) {
                                 ForEach(store.cartItems) { item in
-                                    HStack(spacing: 12) {
+                                    HStack(alignment: .top, spacing: 10) {
                                         ProductImageView(image: item.meal.image, size: 52)
+                                            .padding(.top, 2)
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text(item.meal.name).font(.subheadline).lineLimit(2)
+                                            Text(item.meal.name).font(.subheadline).lineLimit(1)
                                             if !item.specText.isEmpty {
                                                 Text(item.specText).font(.caption)
                                                     .foregroundStyle(.secondary).lineLimit(2)
+                                                    .fixedSize(horizontal: false, vertical: true)
                                             }
                                             HStack(spacing: 8) {
                                                 Text(formatPrice((item.meal.price ?? 0) + item.extraPrice))
@@ -2222,8 +2225,8 @@ struct MenuView: View {
                                                 .buttonStyle(.plain)
                                             }
                                         }
-                                        Spacer()
-                                        HStack(spacing: 10) {
+                                        Spacer(minLength: 4)
+                                        HStack(spacing: 8) {
                                             Button {
                                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                 let qty = item.quantity - 1
@@ -2252,11 +2255,13 @@ struct MenuView: View {
                                             .buttonStyle(PressScaleButtonStyle())
                                         }
                                         .fixedSize()
+                                        .padding(.top, 20)
                                     }
                                     .padding(.horizontal)
-                                    .padding(.vertical, 8)
-                                    .frame(minHeight: 72)
-                                    Divider().padding(.leading, 80)
+                                    .padding(.top, 6)
+                                    .padding(.bottom, 8)
+                                    .frame(height: 94)
+                                    Divider().padding(.leading, 78)
                                 }
                                 if store.cartItems.isEmpty {
                                     Text("还没选餐品").foregroundStyle(.secondary)
@@ -2264,7 +2269,7 @@ struct MenuView: View {
                                 }
                             }
                         }
-                        .frame(height: CGFloat(min(max(store.cartItems.count, 1), 3)) * 73)
+                        .frame(height: CGFloat(min(max(store.cartItems.count, 1), 3)) * 95)
                         .scrollDisabled(store.cartItems.count <= 3)
                     }
                     .background(Color.white)
