@@ -95,6 +95,7 @@ final class AppStore: ObservableObject {
     @Published var stores: [Store] = []
     @Published var selectedStore: Store?
     @Published var meals: [Meal] = []
+    @Published var categoryImages: [String: String] = [:]
     @Published var cartItems: [CartItem] = []
     @Published var busy = false
     @Published var errorText: String?
@@ -342,6 +343,14 @@ final class AppStore: ObservableObject {
             var imgCache = UserDefaults.standard.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
             for m in self.meals where !m.image.isEmpty { imgCache[m.code] = normalizeImageURL(m.image) }
             UserDefaults.standard.set(imgCache, forKey: "mealImageCache")
+            var catImgs: [String: String] = [:]
+            let data = r.dict["data"] ?? r
+            for cat in data.dict["categories"]?.list ?? [] {
+                let catName = cat.str(["name", "categoryName", "title"])
+                let img = findImageURL(cat)
+                if !catName.isEmpty && !img.isEmpty { catImgs[catName] = img }
+            }
+            self.categoryImages = catImgs
             if self.meals.isEmpty {
                 let msg = r.str(["message"])
                 let raw = r.dict["_text"]?.text ?? ""
@@ -855,14 +864,19 @@ struct MenuView: View {
                         Button {
                             selectedCategory = cat
                         } label: {
-                            Text(cat)
-                                .font(.subheadline)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
-                                .padding(.horizontal, 4)
-                                .background(cat == currentCategory ? Color.white : Color.gray.opacity(0.12))
-                                .foregroundStyle(cat == currentCategory ? .orange : .primary)
+                            VStack(spacing: 6) {
+                                if let img = store.categoryImages[cat], !img.isEmpty {
+                                    ProductImageView(image: img, size: 44)
+                                }
+                                Text(cat)
+                                    .font(.subheadline)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .padding(.horizontal, 4)
+                            .background(cat == currentCategory ? Color.white : Color.gray.opacity(0.12))
+                            .foregroundStyle(cat == currentCategory ? .orange : .primary)
                         }
                     }
                 }
