@@ -627,9 +627,10 @@ struct MyCouponsView: View {
                 await wallet.loadConfiguration()
                 if wallet.configured {
                     await wallet.loadCloudCoupons()
+                    let originalCount = loaded.count
                     var matchedIndices = Set<Int>()
                     for cloud in wallet.cloudCoupons {
-                        if let index = loaded.indices.first(where: { i in
+                        if let index = (0..<originalCount).first(where: { i in
                             !matchedIndices.contains(i) && (
                                 (!loaded[i].couponId.isEmpty && loaded[i].couponId == cloud.id)
                                 || loaded[i].id == cloud.id
@@ -656,7 +657,7 @@ struct MyCouponsView: View {
                             }
                         } else if !cloud.title.isEmpty {
                             loaded.append(MyCoupon(
-                                id: "cloud-\(cloud.id)", name: cloud.title,
+                                id: cloud.id.isEmpty ? "cloud-\(cloud.code)-\(loaded.count)" : "cloud-\(cloud.id)", name: cloud.title,
                                 desc: cloud.discountDesc,
                                 usableTime: cloud.datetimeText,
                                 expireTime: cloud.tradeEndDateTime,
