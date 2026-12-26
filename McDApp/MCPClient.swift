@@ -162,9 +162,9 @@ final class MCPClient {
                let v = try? JSONDecoder().decode(JSONValue.self, from: d) {
                 return v
             }
-            if let start = s.range(of: "{\"success\"") ?? s.range(of: "{"),
-               let d = String(s[start.lowerBound...]).data(using: .utf8),
-               let v = try? JSONDecoder().decode(JSONValue.self, from: d) {
+            // 有些工具返回「字段说明 + 内嵌 JSON」，说明里也有花括号，
+            // 逐个候选位置按括号配平提取，优先认带 data/success/code 的对象
+            if let v = Self.embeddedJSON(in: s) {
                 return v
             }
         }
@@ -172,5 +172,47 @@ final class MCPClient {
             return .object(["_text": .string(first)])
         }
         return result
+    }
+
+    static func embeddedJSON(in text: String) -> JSONValue? {
+        var fallback: JSONValue?
+        var searchFrom = text.startIndex
+        while let open = text.range(of: "{", range: searchFrom..<text.endIndex) {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var idx = open.lowerBound
+            var end: String.Index?
+            while idx < text.endIndex {
+                let ch = text[idx]
+                if inString {
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == "\"" { inString = false }
+                } else if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        end = text.index(after: idx)
+                        break
+                    }
+                }
+                idx = text.index(after: idx)
+            }
+            if let end,
+               let data = String(text[open.lowerBound..<end]).data(using: .utf8),
+               let value = try? JSONDecoder().decode(JSONValue.self, from: data),
+               !value.dict.isEmpty {
+                if value.dict["data"] != nil || value.dict["success"] != nil || value.dict["code"] != nil {
+                    return value
+                }
+                if fallback == nil { fallback = value }
+            }
+            searchFrom = text.index(after: open.lowerBound)
+        }
+        return fallback
     }
 }
