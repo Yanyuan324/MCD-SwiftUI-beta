@@ -1105,15 +1105,21 @@ struct MenuView: View {
                                 store.setPlainQuantity(meal, max(0, store.plainQuantity(meal) - 1))
                             } label: {
                                 Image(systemName: "minus.circle").font(.title3)
+                                    .frame(width: 22, height: 22)
                             }
                             .buttonStyle(.plain)
-                            Text("\(store.plainQuantity(meal))").frame(minWidth: 18)
+                            Text("\(store.plainQuantity(meal))")
+                                .frame(minWidth: 18, minHeight: 22)
+                        } else {
+                            Color.clear.frame(width: 22, height: 22)
+                            Color.clear.frame(width: 18, height: 22)
                         }
                         Button { tapPlus(meal) } label: {
                             if store.checkingSpecCodes.contains(meal.code) {
                                 ProgressView().frame(width: 22, height: 22)
                             } else {
                                 Image(systemName: "plus.circle.fill").font(.title3).foregroundStyle(.orange)
+                                    .frame(width: 22, height: 22)
                             }
                         }
                         .buttonStyle(.plain)
