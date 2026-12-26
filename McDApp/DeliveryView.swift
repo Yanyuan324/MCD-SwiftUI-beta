@@ -157,7 +157,7 @@ struct AddressManageView: View {
     var body: some View {
         List {
             Section {
-                Text("麦当劳接口没有删除和修改地址功能。删除是把地址在本 App 里隐藏，修改是新增一个新地址并隐藏旧的，官方账号里的旧地址还在。")
+                Text("删除只在本 App 隐藏，官方账号里还在；修改会新增一个新地址并隐藏旧地址，下单用新地址。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if loading {
@@ -187,6 +187,8 @@ struct AddressManageView: View {
             }
             if !hidden.isEmpty {
                 Section("已隐藏（\(hidden.count)）") {
+                    Text("这些地址只在本 App 隐藏，官方账号里还在。")
+                        .font(.caption).foregroundStyle(.secondary)
                     ForEach(hidden) { addr in
                         HStack {
                             Text(addr.fullAddress).foregroundStyle(.secondary)
@@ -227,6 +229,10 @@ struct AddressManageView: View {
                         }
                     }
                     .disabled(saving || city.isEmpty || contactName.isEmpty || phone.count != 11 || address.isEmpty || addressDetail.isEmpty)
+                    if editing != nil {
+                        Text("保存后会新增一个新地址并隐藏旧地址，下单用新地址；旧地址在官方账号里还在。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
