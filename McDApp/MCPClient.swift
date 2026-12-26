@@ -119,6 +119,11 @@ final class MCPClient {
                let v = try? JSONDecoder().decode(JSONValue.self, from: d) {
                 return v
             }
+            if let start = s.range(of: "{\"success\"") ?? s.range(of: "{"),
+               let d = String(s[start.lowerBound...]).data(using: .utf8),
+               let v = try? JSONDecoder().decode(JSONValue.self, from: d) {
+                return v
+            }
         }
         if let first = texts.first {
             return .object(["_text": .string(first)])
