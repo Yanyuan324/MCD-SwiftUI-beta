@@ -8,6 +8,8 @@ struct Store: Identifiable {
     let storeCode: String
     let beCode: String
     let distance: Double?
+    var latitude: Double? = nil
+    var longitude: Double? = nil
     var distanceText: String {
         guard let d = distance, d > 0 else { return "" }
         return d < 1000 ? "距你 \(Int(d)) 米" : String(format: "距你 %.1f 公里", d / 1000)
@@ -167,7 +169,9 @@ final class AppStore: ObservableObject {
                     address: item.str(["address", "storeAddress", "addr"]),
                     storeCode: code,
                     beCode: item.str(["beCode"]),
-                    distance: item.field(["distance"])?.number
+                    distance: item.field(["distance"])?.number,
+                    latitude: item.field(["latitude", "lat", "storeLatitude", "poiLatitude", "y"])?.number,
+                    longitude: item.field(["longitude", "lng", "lon", "storeLongitude", "poiLongitude", "x"])?.number
                 ))
             }
         }
@@ -833,6 +837,20 @@ struct MenuView: View {
             .pickerStyle(.segmented)
             .padding(.horizontal)
             .padding(.bottom, 8)
+            if store.isDelivery {
+                Button { showAddress = true } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "mappin.and.ellipse").foregroundStyle(.orange)
+                        Text(store.selectedAddress?.fullAddress ?? "选配送地址")
+                            .font(.subheadline).foregroundStyle(.primary).lineLimit(1)
+                        Spacer()
+                        Text("改地址").font(.caption).foregroundStyle(.orange)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 8)
+            }
         HStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 0) {
@@ -1058,6 +1076,7 @@ struct MealDetailView: View {
 
 struct CartView: View {
     @EnvironmentObject var store: AppStore
+    @State private var showAddress = false
     var body: some View {
         NavigationStack {
             List {
@@ -1094,6 +1113,7 @@ struct CartView: View {
                         if let s = store.selectedStore {
                             Text("配送餐厅：\(s.name)").font(.caption).foregroundStyle(.secondary)
                         }
+                        Button("改配送地址") { showAddress = true }
                     }
                 } else {
                 Section("取餐方式") {
@@ -1142,6 +1162,7 @@ struct CartView: View {
                 }
             }
             .navigationTitle("购物车")
+            .sheet(isPresented: $showAddress) { DeliveryAddressView() }
             .sheet(item: $store.payRequest) { req in
                 PaySheetView(url: req.url)
             }
