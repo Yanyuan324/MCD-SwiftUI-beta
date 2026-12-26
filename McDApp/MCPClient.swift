@@ -6,7 +6,7 @@ enum MCPError: LocalizedError {
     case message(String)
     var errorDescription: String? {
         switch self {
-        case .noToken: return "还没填 Token，去「设置」里填"
+        case .noToken: return "还没填 Token，去「我的」-「设置」里填"
         case .http(let code, let body): return "请求失败（\(code)）：\(body.prefix(200))"
         case .message(let m): return m
         }
