@@ -54,6 +54,7 @@ struct PaySheetView: View {
     @StateObject private var nativeWallet = McdNativeWalletBridge()
     let url: URL
     @State private var notice: String?
+    @State private var showProvisioning = false
 
     var jumpURL: URL {
         if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -109,6 +110,12 @@ struct PaySheetView: View {
                             .padding(.horizontal)
                     }
                 }
+                Button(nativeWallet.configured ? "管理本机支付配置" : "导入本机支付配置") {
+                    showProvisioning = true
+                }
+                .font(.footnote)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
                 Button("打开麦当劳 App 付款") {
                     openMcdCashier(orderId: orderIdFromPayURL(url), onOpened: { store.markPayJump() }) { openURL(jumpURL) }
                 }
@@ -147,7 +154,9 @@ struct PaySheetView: View {
             .onChange(of: nativeWallet.refreshToken) { _, _ in
                 store.loadOrders()
             }
+            .sheet(isPresented: $showProvisioning) {
+                McdNativePayProvisioningView(wallet: nativeWallet)
+            }
         }
     }
 }
-
