@@ -3,12 +3,17 @@ options:
   bundleIdPrefix: com.yanyuan
   deploymentTarget:
     iOS: "17.0"
+packages:
+  McdPayKit:
+    path: LocalPackages/McdPayKit
 targets:
   McDApp:
     type: application
     platform: iOS
     sources:
       - McDApp
+    dependencies:
+      - package: McdPayKit
     info:
       path: McDApp/Info.plist
       properties:

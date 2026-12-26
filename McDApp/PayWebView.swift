@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
+import McdPayKit
 import UIKit
 
 func qrImage(from text: String) -> UIImage? {
@@ -41,10 +42,16 @@ func orderIdFromPayURL(_ url: URL) -> String {
         .queryItems?.first(where: { $0.name == "orderId" })?.value ?? ""
 }
 
+func payIdFromPayURL(_ url: URL) -> String {
+    URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?.first(where: { $0.name == "payId" })?.value ?? ""
+}
+
 struct PaySheetView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
     @Environment(\.openURL) var openURL
+    @StateObject private var nativeWallet = McdNativeWalletBridge()
     let url: URL
     @State private var notice: String?
 
@@ -77,6 +84,31 @@ struct PaySheetView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
+                if nativeWallet.configured {
+                    Button {
+                        let orderId = orderIdFromPayURL(url)
+                        let payId = payIdFromPayURL(url)
+                        Task { await nativeWallet.pay(orderId: orderId, payId: payId) }
+                    } label: {
+                        if nativeWallet.isPaying {
+                            ProgressView()
+                        } else {
+                            Text("App 内用麦钱包支付")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .foregroundStyle(.white)
+                    .controlSize(.large)
+                    .disabled(nativeWallet.isPaying || payIdFromPayURL(url).isEmpty)
+                    if let status = nativeWallet.statusText {
+                        Text(status)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                    }
+                }
                 Button("打开麦当劳 App 付款") {
                     openMcdCashier(orderId: orderIdFromPayURL(url), onOpened: { store.markPayJump() }) { openURL(jumpURL) }
                 }
@@ -111,8 +143,11 @@ struct PaySheetView: View {
                     Button("关闭") { dismiss() }
                 }
             }
+            .task { await nativeWallet.loadConfiguration() }
+            .onChange(of: nativeWallet.refreshToken) { _, _ in
+                store.loadOrders()
+            }
         }
     }
 }
-
 
