@@ -104,6 +104,12 @@ enum CouponFieldSupport {
                 return formatDate(d, dateOnly: !format.contains("HH"))
             }
         }
+        if let m = text.range(of: #"^(\d{1,2})(?:月|[-/])(\d{1,2})"#, options: .regularExpression) {
+            let parts = text[m].split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            if parts.count >= 2, !(1...12).contains(parts[0]) || !(1...31).contains(parts[1]) {
+                return ""
+            }
+        }
         for format in ["MM月dd日 HH:mm", "MM月dd日HH:mm", "MM月dd日",
                        "MM-dd HH:mm", "MM/dd HH:mm", "MM-dd", "MM/dd"] {
             let f = DateFormatter()
@@ -122,8 +128,11 @@ enum CouponFieldSupport {
                 }
             }
         }
-        if text.contains("年") || text.contains("-") || text.contains("/") {
-            return text
+        if let m = text.range(of: #"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})"#, options: .regularExpression) {
+            let parts = text[m].split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            if parts.count >= 3, (1...12).contains(parts[1]), (1...31).contains(parts[2]) {
+                return text
+            }
         }
         return ""
     }
@@ -134,7 +143,7 @@ enum CouponFieldSupport {
         let patterns = [
             #"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?"#,
             #"(?<!\d)\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?"#,
-            #"(?<!\d)\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?(?!\d)"#
+            #"(?<![\d:])\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?(?![\d:])"#
         ]
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
@@ -228,7 +237,9 @@ enum CouponFieldSupport {
                         if end.isEmpty { end = dates.last ?? "" }
                     } else if dates.count == 1 {
                         if end.isEmpty { end = dates[0] }
-                    } else if rangeText.isEmpty, !str.trimmingCharacters(in: .whitespaces).isEmpty {
+                    } else if rangeText.isEmpty, !str.trimmingCharacters(in: .whitespaces).isEmpty,
+                              str.range(of: #"^\s*\d{1,2}:\d{2}(:\d{2})?\s*[-~至到]\s*\d{1,2}:\d{2}(:\d{2})?\s*$"#,
+                                        options: .regularExpression) == nil {
                         rangeText = str
                     }
                 case .array(let a):
@@ -305,10 +316,11 @@ enum CouponFieldSupport {
                 end = formatDate(expiry, dateOnly: begin.count <= 10)
             }
         }
-        var usable = rangeText
-        if usable.isEmpty && (!begin.isEmpty || !end.isEmpty) {
+        var usable = ""
+        if !begin.isEmpty || !end.isEmpty {
             usable = begin.isEmpty ? "至 \(end)" : (end.isEmpty ? "\(begin) 起" : "\(begin) 至 \(end)")
         }
+        if usable.isEmpty { usable = rangeText }
         if usable.isEmpty { usable = remainText }
         return (usable, end)
     }
