@@ -80,6 +80,11 @@ struct CartItem: Identifiable {
     let extraPrice: Double
 }
 
+struct PayRequest: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var token: String {
@@ -93,6 +98,7 @@ final class AppStore: ObservableObject {
     @Published var errorText: String?
     @Published var priceText: String?
     @Published var payURL: URL?
+    @Published var payRequest: PayRequest?
     @Published var takeWayCode = "eat-in"
     @Published var takeWays: [(String, String)] = [("eat-in", "堂食"), ("take-in-store", "打包带走")]
     @Published var payExpireText: String?
@@ -468,6 +474,8 @@ final class AppStore: ObservableObject {
             if let url = URL(string: pay), pay.hasPrefix("http") {
                 self.lastOrderedFingerprint = self.cartFingerprint
                 self.payURL = url
+                self.errorText = nil
+                self.payRequest = PayRequest(url: url)
                 let amount = Self.amountText(r) ?? Self.amountText(calc) ?? ""
                 self.priceText = "订单已创建" + (orderId.isEmpty ? "" : "（订单号 \(orderId)）") + (amount.isEmpty ? "" : "，应付 \(amount)") + "。请在 15 分钟内付款，超时订单失效。"
             } else {
@@ -496,6 +504,7 @@ final class AppStore: ObservableObject {
         }
         priceText = nil
         payURL = nil
+        payRequest = nil
         loadMenu()
         selectedTab = 1
     }
@@ -561,7 +570,7 @@ struct ContentView: View {
             if store.busy { ProgressView().scaleEffect(1.4) }
         }
         .alert("提示", isPresented: Binding(
-            get: { store.errorText != nil },
+            get: { store.errorText != nil && store.payRequest == nil },
             set: { if !$0 { store.errorText = nil } }
         )) {
             Button("好", role: .cancel) {}
@@ -1038,7 +1047,6 @@ struct MealDetailView: View {
 
 struct CartView: View {
     @EnvironmentObject var store: AppStore
-    @State private var showPay = false
     var body: some View {
         NavigationStack {
             List {
@@ -1111,9 +1119,9 @@ struct CartView: View {
                     .disabled(store.cartItems.isEmpty)
                     .opacity(store.creatingOrder ? 0.6 : 1)
                 }
-                if store.payURL != nil {
+                if let url = store.payURL {
                     Section("付款") {
-                        Button("打开支付页") { showPay = true }
+                        Button("打开支付页") { store.payRequest = PayRequest(url: url) }
                         Text("下单后会自动打开支付页，在页面里选微信或支付宝付款；支付页可能会跳转到麦当劳 App，这是支付链接本身的行为。")
                             .font(.caption).foregroundStyle(.secondary)
                         if let expire = store.payExpireText {
@@ -1123,13 +1131,8 @@ struct CartView: View {
                 }
             }
             .navigationTitle("购物车")
-            .onChange(of: store.payURL) { _, newValue in
-                if newValue != nil { showPay = true }
-            }
-            .sheet(isPresented: $showPay) {
-                if let url = store.payURL {
-                    PaySheetView(url: url)
-                }
+            .sheet(item: $store.payRequest) { req in
+                PaySheetView(url: req.url)
             }
         }
     }
