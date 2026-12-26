@@ -122,6 +122,8 @@ final class AppStore: ObservableObject {
     @Published var showSettings = false
     @Published var isDelivery = false
     @Published var creatingOrder = false
+    @Published var payReturnRefreshToken = 0
+    var awaitingPayReturn = false
     var lastOrderedFingerprint: String?
     @Published var addresses: [DeliveryAddress] = []
     @Published var allAddresses: [DeliveryAddress] = []
@@ -547,7 +549,7 @@ final class AppStore: ObservableObject {
                 self.payURL = url
                 self.errorText = nil
                 let payOrderId = orderId.isEmpty ? orderIdFromPayURL(url) : orderId
-                openMcdCashier(orderId: payOrderId) { self.payRequest = PayRequest(url: url) }
+                openMcdCashier(orderId: payOrderId, onOpened: { self.markPayJump() }) { self.payRequest = PayRequest(url: url) }
                 let amount = Self.amountText(r) ?? Self.amountText(calc) ?? ""
                 self.priceText = "订单已创建" + (orderId.isEmpty ? "" : "（订单号 \(orderId)）") + (amount.isEmpty ? "" : "，应付 \(amount)") + "。请在 15 分钟内付款，超时订单失效。"
             } else {
@@ -628,7 +630,7 @@ final class AppStore: ObservableObject {
         }
         if let url = URL(string: link), link.hasPrefix("http") {
             let payOrderId = orderId.isEmpty ? orderIdFromPayURL(url) : orderId
-            openMcdCashier(orderId: payOrderId) { self.payRequest = PayRequest(url: url) }
+            openMcdCashier(orderId: payOrderId, onOpened: { self.markPayJump() }) { self.payRequest = PayRequest(url: url) }
         } else {
             errorText = "没拿到这单的支付链接，去麦当劳 App 我的订单里付款吧"
         }
@@ -672,6 +674,17 @@ final class AppStore: ObservableObject {
         payRequest = nil
         loadMenu()
         selectedTab = 0
+    }
+
+    func markPayJump() {
+        awaitingPayReturn = true
+    }
+
+    func refreshAfterPayReturnIfNeeded() {
+        guard awaitingPayReturn else { return }
+        awaitingPayReturn = false
+        payReturnRefreshToken += 1
+        loadMine()
     }
 
     func loadMine() {
@@ -743,6 +756,7 @@ final class AppStore: ObservableObject {
 
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
+    @Environment(\.scenePhase) var scenePhase
     var body: some View {
         TabView(selection: $store.selectedTab) {
             OrderView()
@@ -751,6 +765,9 @@ struct ContentView: View {
             MineView()
                 .tabItem { Label("我的", systemImage: "person") }
                 .tag(1)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.refreshAfterPayReturnIfNeeded() }
         }
         .overlay {
             if store.busy && !(store.selectedTab == 0 && store.selectedStore == nil) {
