@@ -151,6 +151,7 @@ final class McdNativeWalletBridge: ObservableObject {
         do {
             accountGeneration += 1
             clearCloudData()
+            clearCloudCache()
             clearPendingExternal()
             guard let data = json.data(using: .utf8), !data.isEmpty else {
                 provisioningMessage = "配置内容为空"
@@ -222,6 +223,7 @@ final class McdNativeWalletBridge: ObservableObject {
 
     func clearProvisioning() async {
         accountGeneration += 1
+        clearCloudCache()
         for account in ["signing-material", "official-session", "login-key", "login-device"] {
             try? McdKeychain.delete(account: account)
         }
@@ -279,6 +281,7 @@ final class McdNativeWalletBridge: ObservableObject {
             let result = try await loginClient.submitCode(code)
             accountGeneration += 1
             clearCloudData()
+            clearCloudCache()
             try McdKeychain.save(result.session, account: "official-session")
             try? McdKeychain.delete(account: "mcd-native-refresh-claimed")
             await loadConfiguration()
@@ -415,14 +418,71 @@ final class McdNativeWalletBridge: ObservableObject {
         }
     }
 
-    func loadCloudProfile() async {
+    // MARK: - Cloud local cache
+    //
+    // 本 App 与官方 App 是单会话，登录会把官方 App 挤下线，所以云端展示
+    // 数据尽量走本地缓存、少发请求。TTL 按实时性分档：
+    // 资料 6 小时、徽章 24 小时、收藏 24 小时（变化慢）；
+    // 地址 6 小时（下单要用，不能太旧，改地址后靠强制刷新）；
+    // 优惠券 30 分钟、订单第一页 30 分钟（状态会变）；
+    // 菜单补全 30 分钟且按餐厅+日期+时段+堂食外卖分开存（价格/售罄实时性高）。
+    // 缓存只存展示数据，不存会话/Token；退出登录/换账号清缓存，
+    // 关开关只清内存不清缓存。钱包余额是钱，不缓存。
+
+    private struct CloudCacheEntry<T: Codable>: Codable {
+        let savedAt: Date
+        let value: T
+    }
+
+    private var cloudCacheDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CloudCache", isDirectory: true)
+    }
+
+    private func cloudCacheRead<T: Codable>(_ type: T.Type, key: String, ttl: TimeInterval, label: String) -> T? {
+        // 没登录时不读缓存，避免退出后旧账号数据又冒出来
+        guard client != nil else { return nil }
+        let file = cloudCacheDirectory.appendingPathComponent(key + ".json")
+        guard let data = try? Data(contentsOf: file),
+              let entry = try? JSONDecoder().decode(CloudCacheEntry<T>.self, from: data) else {
+            return nil
+        }
+        let age = Date().timeIntervalSince(entry.savedAt)
+        if age <= ttl {
+            AppLog.log("cloud", "\(label)缓存命中，\(Int(age / 60)) 分钟前")
+            return entry.value
+        }
+        AppLog.log("cloud", "\(label)缓存过期，重新读取")
+        return nil
+    }
+
+    private func cloudCacheWrite<T: Codable>(_ value: T, key: String) {
+        let dir = cloudCacheDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(CloudCacheEntry(savedAt: Date(), value: value)) {
+            try? data.write(to: dir.appendingPathComponent(key + ".json"), options: .atomic)
+        }
+    }
+
+    func clearCloudCache() {
+        try? FileManager.default.removeItem(at: cloudCacheDirectory)
+        AppLog.log("cloud", "云端缓存已清除")
+    }
+
+    func loadCloudProfile(force: Bool = false) async {
+        if !force, let cached = cloudCacheRead(
+            McdCloudProfile.self, key: "profile", ttl: 6 * 3600, label: "资料") {
+            cloudProfile = cached
+            return
+        }
         if let profile = await cloudCall({ try await $0.cloudProfile() }) {
             cloudProfile = profile
+            cloudCacheWrite(profile, key: "profile")
             AppLog.log("cloud", "资料读取成功")
         }
     }
 
-    func loadCloudOrders(reset: Bool) async {
+    func loadCloudOrders(reset: Bool, force: Bool = false) async {
         guard !cloudOrderLoading else { return }
         if reset {
             cloudOrderCursor = ""
@@ -431,12 +491,22 @@ final class McdNativeWalletBridge: ObservableObject {
         } else if cloudOrderLoaded && !cloudOrderHasNext {
             return
         }
+        // 只缓存第一页；翻页永远走网络
+        if reset, !force, let cached = cloudCacheRead(
+            McdCloudOrderPage.self, key: "orders-first-page", ttl: 30 * 60, label: "订单") {
+            cloudOrders = cached.orders
+            cloudOrderCursor = cached.nextCursor
+            cloudOrderHasNext = cached.hasNext && !cached.nextCursor.isEmpty && !cached.orders.isEmpty
+            cloudOrderLoaded = true
+            return
+        }
         cloudOrderLoading = true
         defer { cloudOrderLoading = false }
         let cursor = cloudOrderCursor
         guard let page = await cloudCall({ try await $0.cloudOrderPage(cursor: cursor) }) else { return }
         if reset || cursor.isEmpty {
             cloudOrders = page.orders
+            cloudCacheWrite(page, key: "orders-first-page")
         } else {
             let known = Set(cloudOrders.map(\.orderId))
             cloudOrders += page.orders.filter { !known.contains($0.orderId) }
@@ -447,36 +517,67 @@ final class McdNativeWalletBridge: ObservableObject {
         AppLog.log("cloud", "订单读取成功，本页 \(page.orders.count) 单，还有下一页 \(cloudOrderHasNext)")
     }
 
-    func loadCloudAddresses() async {
+    func loadCloudAddresses(force: Bool = false) async {
+        if !force, let cached = cloudCacheRead(
+            [McdCloudAddress].self, key: "addresses", ttl: 6 * 3600, label: "地址") {
+            cloudAddresses = cached
+            return
+        }
         if let addresses = await cloudCall({ try await $0.cloudAddresses() }) {
             cloudAddresses = addresses
+            cloudCacheWrite(addresses, key: "addresses")
             AppLog.log("cloud", "地址读取成功，\(addresses.count) 个")
         }
     }
 
-    func loadCloudBadges() async {
+    func loadCloudBadges(force: Bool = false) async {
+        if !force, let cached = cloudCacheRead(
+            McdCloudBadgeSummary.self, key: "badges", ttl: 24 * 3600, label: "徽章") {
+            cloudBadges = cached
+            return
+        }
         if let badges = await cloudCall({ try await $0.cloudBadges() }) {
             cloudBadges = badges
+            cloudCacheWrite(badges, key: "badges")
             AppLog.log("cloud", "徽章读取成功，已点亮 \(badges.activatedCount)/\(badges.totalCount)")
         }
     }
 
-    func loadCloudCoupons() async {
+    func loadCloudCoupons(force: Bool = false) async {
+        if !force, let cached = cloudCacheRead(
+            [McdCloudCoupon].self, key: "coupons", ttl: 30 * 60, label: "优惠券") {
+            cloudCoupons = cached
+            return
+        }
         if let coupons = await cloudCall({ try await $0.cloudCoupons() }) {
             cloudCoupons = coupons
+            cloudCacheWrite(coupons, key: "coupons")
             AppLog.log("cloud", "优惠券读取成功，\(coupons.count) 张")
         }
     }
 
-    func loadCloudFavorites(latitude: Double?, longitude: Double?) async {
+    func loadCloudFavorites(latitude: Double?, longitude: Double?, force: Bool = false) async {
+        if !force, let cached = cloudCacheRead(
+            [McdCloudFavoriteStore].self, key: "favorites", ttl: 24 * 3600, label: "收藏餐厅") {
+            cloudFavorites = cached
+            return
+        }
         cloudFavorites = []
         if let stores = await cloudCall({ try await $0.cloudFavoriteStores(latitude: latitude, longitude: longitude) }) {
             cloudFavorites = stores
+            cloudCacheWrite(stores, key: "favorites")
             AppLog.log("cloud", "收藏餐厅读取成功，\(stores.count) 家")
         }
     }
 
-    func loadCloudMenu(storeCode: String, date: String, time: String, dayPartCode: Int, orderType: Int) async {
+    func loadCloudMenu(storeCode: String, date: String, time: String, dayPartCode: Int, orderType: Int, force: Bool = false) async {
+        // 菜单实时性高：30 分钟，且按餐厅+日期+时段+堂食外卖分开缓存
+        let key = "menu-\(storeCode)-\(date)-\(dayPartCode)-\(orderType)"
+        if !force, let cached = cloudCacheRead(
+            [McdCloudMenuCategory].self, key: key, ttl: 30 * 60, label: "菜单补全") {
+            cloudMenuCategories = cached
+            return
+        }
         cloudMenuCategories = []
         if let categories = await cloudCall({
             try await $0.cloudMenu(
@@ -485,6 +586,7 @@ final class McdNativeWalletBridge: ObservableObject {
             )
         }) {
             cloudMenuCategories = categories
+            cloudCacheWrite(categories, key: key)
             AppLog.log("cloud", "菜单补全读取成功，\(categories.count) 个分类")
         }
     }
