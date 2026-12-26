@@ -16,6 +16,9 @@ targets:
           - mcdapp
           - mqq
           - mqqwpa
+          - loadcontroller
+          - altstore
+          - sidestore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yanyuan.mcd
