@@ -102,6 +102,7 @@ final class AppStore: ObservableObject {
     @Published var selectedTab = 0
     @Published var isDelivery = false
     @Published var creatingOrder = false
+    var lastOrderedFingerprint: String?
     @Published var addresses: [DeliveryAddress] = []
     @Published var selectedAddress: DeliveryAddress?
     var pickupStore: Store?
@@ -432,9 +433,19 @@ final class AppStore: ObservableObject {
         }
     }
 
+    var cartFingerprint: String {
+        let items = cartItems.map { "\($0.id)x\($0.quantity)" }.sorted().joined(separator: ",")
+        return [selectedStore?.storeCode ?? "", isDelivery ? "delivery" : takeWayCode,
+                selectedAddress?.id ?? "", items].joined(separator: "|")
+    }
+
     func createOrder() {
         if creatingOrder {
             errorText = "正在创建订单，请勿重复点击"
+            return
+        }
+        if payURL != nil, lastOrderedFingerprint == cartFingerprint {
+            errorText = "已为当前购物车创建订单，请勿重复下单；加了新菜品后可再下单"
             return
         }
         creatingOrder = true
@@ -455,6 +466,7 @@ final class AppStore: ObservableObject {
             let expire = (data.dict["orderDetail"] ?? data).str(["expirePayTime"])
             if !expire.isEmpty { self.payExpireText = expire }
             if let url = URL(string: pay), pay.hasPrefix("http") {
+                self.lastOrderedFingerprint = self.cartFingerprint
                 self.payURL = url
                 let amount = Self.amountText(r) ?? Self.amountText(calc) ?? ""
                 self.priceText = "订单已创建" + (orderId.isEmpty ? "" : "（订单号 \(orderId)）") + (amount.isEmpty ? "" : "，应付 \(amount)") + "。请在 15 分钟内付款，超时订单失效。"
