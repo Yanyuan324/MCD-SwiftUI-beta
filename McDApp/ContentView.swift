@@ -1684,26 +1684,50 @@ struct MealDetailView: View {
                 return normalizeImageURL(meal.image)
             }
             func normalized(_ s: String) -> String {
-                s.filter { !$0.isWhitespace && !$0.isNumber && !"()（）-·/块根份杯个".contains($0) }
+                var core = s
+                for (from, to) in [("无糖可口可乐", "可乐"), ("可口可乐", "可乐"), ("零度可乐", "可乐")] {
+                    core = core.replacingOccurrences(of: from, with: to)
+                }
+                for token in ["超大杯", "特大杯", "大杯", "中杯", "小杯",
+                              "大份", "中份", "小份", "超大", "特大",
+                              "标准杯", "标准", "大", "中", "小"] {
+                    core = core.replacingOccurrences(of: token, with: "")
+                }
+                return core.filter { !$0.isWhitespace && !$0.isNumber && !"()（）-·/块根份杯个".contains($0) }
+            }
+            func score(_ candidate: String, _ target: String) -> Int? {
+                guard candidate.count >= 2, target.count >= 2 else { return nil }
+                if candidate == target { return 1000 + target.count }
+                if candidate.contains(target) || target.contains(candidate) {
+                    return min(candidate.count, target.count)
+                }
+                return nil
             }
             let target = normalized(name)
-            if target.count >= 3 {
+            if target.count >= 2 {
+                let siblings = rounds.flatMap { choices($0) }.compactMap { sibling -> (Int, String)? in
+                    let siblingName = sibling.str(["name", "productName", "mealName", "title"])
+                    guard siblingName != name,
+                          let value = score(normalized(siblingName), target) else { return nil }
+                    let img = findImageURL(sibling)
+                    return img.isEmpty ? nil : (value, img)
+                }
+                if let best = siblings.max(by: { $0.0 < $1.0 }) {
+                    return best.1
+                }
                 let candidates = store.meals.filter { !$0.image.isEmpty }.compactMap { meal -> (Int, Meal)? in
-                    let candidate = normalized(meal.name)
-                    guard candidate.count >= 3,
-                          candidate == target || candidate.contains(target) || target.contains(candidate)
-                    else { return nil }
-                    return (min(candidate.count, target.count), meal)
+                    guard let value = score(normalized(meal.name), target) else { return nil }
+                    return (value, meal)
                 }
                 if let best = candidates.max(by: { $0.0 < $1.0 }) {
                     return normalizeImageURL(best.1.image)
                 }
-                for (cachedName, img) in nameCache where !img.isEmpty {
-                    let candidate = normalized(cachedName)
-                    if candidate.count >= 3,
-                       candidate == target || candidate.contains(target) || target.contains(candidate) {
-                        return img
-                    }
+                let cached = nameCache.filter { !$0.value.isEmpty }.compactMap { pair -> (Int, String)? in
+                    guard let value = score(normalized(pair.key), target) else { return nil }
+                    return (value, pair.value)
+                }
+                if let best = cached.max(by: { $0.0 < $1.0 }) {
+                    return best.1
                 }
             }
         }
