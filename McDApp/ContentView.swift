@@ -2401,6 +2401,11 @@ struct MineView: View {
                 }
                 Section {
                     NavigationLink {
+                        ActivityView()
+                    } label: {
+                        Label("活动", systemImage: "gift")
+                    }
+                    NavigationLink {
                         OrdersView()
                     } label: {
                         Label("我的订单", systemImage: "list.bullet.rectangle")
