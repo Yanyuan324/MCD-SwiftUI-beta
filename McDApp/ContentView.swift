@@ -419,10 +419,159 @@ final class AppStore: ObservableObject {
             do { try await loadMenuAsync() } catch {
                 errorText = "菜单加载失败：\(error.localizedDescription)"
             }
+            if !wasDelivery { await syncPickupCartToDelivery() }
             return true
         } catch {
             errorText = "查可配送餐厅失败：\(error.localizedDescription)"
             return false
+        }
+    }
+
+
+    func mappedModification(_ payload: JSONValue?, hint: String, to mod: JSONValue)
+        -> (payload: JSONValue?, text: String, extra: Double) {
+        var selection = ModificationSupport.defaultSelection(mod)
+        let entries = payload?.dict["values"]?.list ?? []
+        if !entries.isEmpty {
+            for entry in entries {
+                let code = entry.str(["code", "valueCode", "id"])
+                let key = entry.str(["key", "selectedKey", "valueKey", "unselectedKey"])
+                for group in ModificationSupport.groups(mod) {
+                    for v in ModificationSupport.values(group) {
+                        guard !code.isEmpty,
+                              [v.str(["code"]), v.str(["valueCode"]), v.str(["id"])].contains(code)
+                        else { continue }
+                        let id = ModificationSupport.valueID(v)
+                        if key.isEmpty || [v.str(["selectedKey"]), v.str(["key"]), v.str(["valueKey"])].contains(key) {
+                            if ModificationSupport.maxValues(group) == 1 {
+                                selection.subtract(ModificationSupport.values(group).map { ModificationSupport.valueID($0) })
+                            }
+                            selection.insert(id)
+                        } else if v.str(["unselectedKey"]) == key {
+                            selection.remove(id)
+                        }
+                    }
+                }
+            }
+        } else if !hint.isEmpty {
+            let tokens = hint.split(whereSeparator: { "、,，/ ".contains($0) }).map(String.init)
+            for group in ModificationSupport.groups(mod) {
+                for v in ModificationSupport.values(group) {
+                    let name = ModificationSupport.valueName(v)
+                    let id = ModificationSupport.valueID(v)
+                    if tokens.contains(name) {
+                        if ModificationSupport.maxValues(group) == 1 {
+                            selection.subtract(ModificationSupport.values(group).map { ModificationSupport.valueID($0) })
+                        }
+                        selection.insert(id)
+                    } else if tokens.contains("去\(name)") || tokens.contains("不要\(name)") {
+                        selection.remove(id)
+                    }
+                }
+            }
+        }
+        return (ModificationSupport.payload(mod, selection: selection),
+                ModificationSupport.changedText(mod, selection: selection).joined(separator: "、"),
+                ModificationSupport.extraPrice(mod, selection: selection))
+    }
+
+    func syncPickupCartToDelivery() async {
+        guard isDelivery, deliveryCartItems.isEmpty, !pickupCartItems.isEmpty, !meals.isEmpty else { return }
+        var matched = 0
+        var unmatched: [String] = []
+        for item in pickupCartItems {
+            let meal = meals.first(where: { $0.code == item.meal.code })
+                ?? meals.first(where: { $0.name == item.meal.name })
+                ?? meals.first(where: { couponClean($0.name) == couponClean(item.meal.name) && couponClean($0.name).count >= 2 })
+            guard let meal else { unmatched.append(item.meal.name); continue }
+            let rounds = (try? await fetchMealRounds(meal)) ?? []
+            let pickupCombos: [JSONValue] = (item.roundList?.list ?? []).flatMap {
+                $0.dict["comboItemList"]?.list ?? []
+            }
+            let specParts = item.specText.split(separator: "、").map(String.init)
+            if rounds.isEmpty && mealModificationCache[meal.code] == nil {
+                if let i = deliveryCartItems.firstIndex(where: { $0.id == meal.code }) {
+                    deliveryCartItems[i].quantity += item.quantity
+                } else {
+                    deliveryCartItems.append(CartItem(id: meal.code, meal: meal, quantity: item.quantity,
+                                                      roundList: nil, specText: "", extraPrice: 0))
+                }
+                matched += item.quantity
+                continue
+            }
+            var arr: [JSONValue] = []
+            var parts: [String] = []
+            var extra = 0.0
+            let defaults = MealDetailView.defaultPicks(rounds)
+            for (ri, round) in rounds.enumerated() {
+                let cs = MealDetailView.choices(round)
+                guard !cs.isEmpty else { continue }
+                var pickIdx: Int?
+                var pickupCombo: JSONValue?
+                for combo in pickupCombos {
+                    let code = combo.str(["code", "productCode"])
+                    if let idx = cs.firstIndex(where: { $0.str(["code", "productCode"]) == code && !code.isEmpty }) {
+                        pickIdx = idx; pickupCombo = combo; break
+                    }
+                }
+                if pickIdx == nil {
+                    for part in specParts {
+                        let base = part.components(separatedBy: "（特制：").first ?? part
+                        if let idx = cs.firstIndex(where: { $0.str(["name", "productName"]) == base }) {
+                            pickIdx = idx; break
+                        }
+                    }
+                }
+                let idx = pickIdx ?? defaults[ri] ?? 0
+                let choice = cs[idx]
+                let choiceName = choice.str(["name", "productName"])
+                var comboItem: [String: JSONValue] = [
+                    "code": .string(choice.str(["code", "productCode"])),
+                    "quantity": .number(1)
+                ]
+                var part = choiceName
+                if let mod = ModificationSupport.modification(in: choice) {
+                    let hintPart = specParts.first(where: { $0.hasPrefix(choiceName) }) ?? ""
+                    let hint = hintPart.components(separatedBy: "（特制：").last?
+                        .replacingOccurrences(of: "）", with: "") ?? ""
+                    let mapped = mappedModification(pickupCombo?.dict["modification"],
+                                                    hint: pickupCombo == nil ? hint : "", to: mod)
+                    if let payload = mapped.payload { comboItem["modification"] = payload }
+                    if !mapped.text.isEmpty { part += "（特制：\(mapped.text)）" }
+                    extra += mapped.extra
+                }
+                let diffRaw = choice.field(["diffPrice"])?.number
+                    ?? Double(choice.str(["diffPrice"]).filter { $0.isNumber || $0 == "." || $0 == "-" }) ?? 0
+                extra += diffRaw
+                let roundId = round.str(["round", "roundId", "id"])
+                arr.append(.object([
+                    "round": .string(roundId.isEmpty ? "\(ri + 1)" : roundId),
+                    "comboItemList": .array([.object(comboItem)])
+                ]))
+                if !part.isEmpty { parts.append(part) }
+            }
+            var topPayload: JSONValue?
+            if let mod = mealModificationCache[meal.code] {
+                let hint = specParts.last(where: { $0.hasPrefix("特制：") })?
+                    .replacingOccurrences(of: "特制：", with: "") ?? ""
+                let mapped = mappedModification(item.modification,
+                                                hint: item.modification == nil ? hint : "", to: mod)
+                topPayload = mapped.payload
+                if !mapped.text.isEmpty { parts.append("特制：\(mapped.text)") }
+                extra += mapped.extra
+            }
+            addSpecItem(meal: meal, quantity: item.quantity,
+                        roundList: arr.isEmpty ? nil : .array(arr),
+                        modification: topPayload,
+                        specText: parts.joined(separator: "、"), extraPrice: extra)
+            matched += item.quantity
+        }
+        if matched > 0 {
+            var text = "已匹配堂食餐品到外卖购物车：\(matched) 件"
+            if !unmatched.isEmpty { text += "，没匹配上：\(unmatched.joined(separator: "、"))" }
+            autoClaimText = text
+        } else if !unmatched.isEmpty {
+            autoClaimText = "堂食餐品在外卖菜单没匹配上：\(unmatched.joined(separator: "、"))"
         }
     }
 
