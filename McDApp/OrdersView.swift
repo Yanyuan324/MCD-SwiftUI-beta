@@ -454,13 +454,16 @@ struct OrderDetailView: View {
             .background(.bar)
         }
         .sheet(item: $store.payRequest) { req in PaySheetView(url: req.url) }
-        .confirmationDialog("取消这个订单？", isPresented: $showCancelConfirm, titleVisibility: .visible) {
-            Button("取消订单", role: .destructive) {
-                Task {
-                    if await store.cancelOrder(orderId: order.orderId) { dismiss() }
+        .confirmationDialog("选择取消原因", isPresented: $showCancelConfirm, titleVisibility: .visible) {
+            ForEach([(1, "不想买了"), (2, "选错餐品"), (3, "选错餐厅"),
+                     (4, "等太久了"), (5, "价格不合适"), (-1, "其他原因")], id: \.0) { code, label in
+                Button(label, role: .destructive) {
+                    Task {
+                        if await store.cancelOrder(orderId: order.orderId, reasonCode: code) { dismiss() }
+                    }
                 }
             }
-            Button("再想想", role: .cancel) {}
+            Button("不取消了", role: .cancel) {}
         }
         .task {
             guard !order.orderId.isEmpty, detail == nil else { return }
