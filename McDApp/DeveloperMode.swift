@@ -100,7 +100,7 @@ enum AppLog {
         系统：\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)
         设备：\(UIDevice.current.model)
         生成时间：\(timestamp())
-        登录模式开关：订单 \(LoginMode.enabled(LoginMode.ordersKey)) / 头像昵称 \(LoginMode.enabled(LoginMode.profileKey)) / 地址 \(LoginMode.enabled(LoginMode.addressesKey)) / 菜单 \(LoginMode.enabled(LoginMode.menuKey)) / 优惠券 \(LoginMode.enabled(LoginMode.couponsKey)) / 徽章 \(LoginMode.enabled(LoginMode.badgesKey)) / 收藏 \(LoginMode.enabled(LoginMode.favoritesKey)) / 钱包积分 \(LoginMode.enabled(LoginMode.walletKey))
+        登录模式开关：订单 \(LoginMode.enabled(LoginMode.ordersKey)) / 头像昵称 \(LoginMode.enabled(LoginMode.profileKey)) / 地址 \(LoginMode.enabled(LoginMode.addressesKey)) / 菜单 \(LoginMode.enabled(LoginMode.menuKey)) / 优惠券 \(LoginMode.enabled(LoginMode.couponsKey)) / 徽章 \(LoginMode.enabled(LoginMode.badgesKey)) / 钱包积分 \(LoginMode.enabled(LoginMode.walletKey))
         """
     }
 
