@@ -1500,6 +1500,28 @@ enum ModificationSupport {
         }
         return result
     }
+    static func image(_ v: JSONValue) -> String {
+        let direct = normalizeImageURL(v.str([
+            "image", "imageUrl", "imageURL", "valueImage", "valueImageUrl",
+            "ingredientImage", "ingredientImageUrl", "materialImage", "materialImageUrl",
+            "toppingImage", "toppingImageUrl", "productImage", "productImageUrl",
+            "mealImage", "mealImageUrl", "mainImage", "mainImageUrl",
+            "pic", "picUrl", "picURL", "picture", "pictureUrl",
+            "img", "imgUrl", "imgURL", "photo", "photoUrl",
+            "thumbnail", "thumbnailUrl", "icon", "iconUrl", "cover", "coverUrl"
+        ]))
+        if !direct.isEmpty { return direct }
+        for key in ["ingredient", "material", "topping", "product", "value", "detail"] {
+            if let nested = v.dict[key] {
+                let img = normalizeImageURL(nested.str([
+                    "image", "imageUrl", "imageURL", "pic", "picUrl", "img", "imgUrl",
+                    "photo", "photoUrl", "thumbnail", "thumbnailUrl", "icon", "iconUrl"
+                ]))
+                if !img.isEmpty { return img }
+            }
+        }
+        return ""
+    }
     static func price(_ v: JSONValue) -> Double {
         let n = v.field(["diffPrice", "addPrice", "extraPrice", "price"])?.number ?? 0
         return abs(n) >= 1000 ? n / 100 : n
@@ -1564,37 +1586,130 @@ struct ModificationSheet: View {
     @Binding var selection: Set<String>
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(Array(ModificationSupport.groups(modification).enumerated()), id: \.offset) { _, group in
-                    Section(ModificationSupport.groupName(group)) {
-                        ForEach(Array(ModificationSupport.values(group).enumerated()), id: \.offset) { _, v in
-                            let id = ModificationSupport.valueID(v)
-                            let selected = selection.contains(id)
-                            Button {
-                                toggle(group: group, id: id)
-                            } label: {
-                                HStack {
-                                    Text(ModificationSupport.valueName(v)).foregroundStyle(.primary)
-                                    Spacer()
-                                    let price = ModificationSupport.price(v)
-                                    if price != 0 && !ModificationSupport.isDefault(v) {
-                                        Text("+ \(formatPrice(price))").font(.subheadline).foregroundStyle(.orange)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    ForEach(Array(ModificationSupport.groups(modification).enumerated()), id: \.offset) { _, group in
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text(ModificationSupport.groupName(group))
+                                .font(.headline)
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
+                                      alignment: .leading, spacing: 18) {
+                                ForEach(Array(ModificationSupport.values(group).enumerated()), id: \.offset) { _, v in
+                                    let id = ModificationSupport.valueID(v)
+                                    let selected = selection.contains(id)
+                                    Button {
+                                        toggle(group: group, id: id)
+                                    } label: {
+                                        let image = ModificationSupport.image(v)
+                                        let price = ModificationSupport.price(v)
+                                        VStack(spacing: 8) {
+                                            if !image.isEmpty {
+                                                ZStack(alignment: .topTrailing) {
+                                                    modificationImage(image)
+                                                        .frame(width: 80, height: 80)
+                                                        .clipShape(Circle())
+                                                        .overlay {
+                                                            Circle().stroke(selected ? Color.yellow : Color.gray.opacity(0.25),
+                                                                            lineWidth: selected ? 3 : 1)
+                                                        }
+                                                    if selected {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.caption.bold())
+                                                            .foregroundStyle(.black)
+                                                            .frame(width: 24, height: 24)
+                                                            .background(Color.yellow)
+                                                            .clipShape(Circle())
+                                                            .offset(x: 4, y: -4)
+                                                    }
+                                                }
+                                                Text(ModificationSupport.valueName(v))
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(.primary)
+                                                    .multilineTextAlignment(.center)
+                                                    .lineLimit(2)
+                                                if price != 0 && !ModificationSupport.isDefault(v) {
+                                                    Text("+ \(formatPrice(price))")
+                                                        .font(.subheadline)
+                                                        .foregroundStyle(.orange)
+                                                }
+                                            } else {
+                                                ZStack(alignment: .topTrailing) {
+                                                    VStack(spacing: 4) {
+                                                        Text(ModificationSupport.valueName(v))
+                                                            .font(.subheadline)
+                                                            .foregroundStyle(.primary)
+                                                            .multilineTextAlignment(.center)
+                                                            .lineLimit(2)
+                                                        if price != 0 && !ModificationSupport.isDefault(v) {
+                                                            Text("+ \(formatPrice(price))")
+                                                                .font(.subheadline)
+                                                                .foregroundStyle(.orange)
+                                                        }
+                                                    }
+                                                    .frame(maxWidth: .infinity)
+                                                    .padding(.vertical, 14)
+                                                    .padding(.horizontal, 6)
+                                                    .overlay {
+                                                        RoundedRectangle(cornerRadius: 12)
+                                                            .stroke(selected ? Color.yellow : Color.gray.opacity(0.3),
+                                                                    lineWidth: selected ? 3 : 1)
+                                                    }
+                                                    if selected {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.caption.bold())
+                                                            .foregroundStyle(.black)
+                                                            .frame(width: 24, height: 24)
+                                                            .background(Color.yellow)
+                                                            .clipShape(Circle())
+                                                            .offset(x: 4, y: -8)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity)
                                     }
-                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(selected ? .orange : .secondary)
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
                     }
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 20)
             }
+            .background(Color.white)
             .navigationTitle("\(title)特制")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+            .safeAreaInset(edge: .bottom) {
+                Button { dismiss() } label: {
+                    Text("选好了")
+                        .font(.headline)
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .background(Color.yellow)
+                        .clipShape(Capsule())
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.white)
+            }
+        }
+    }
+    @ViewBuilder
+    func modificationImage(_ image: String) -> some View {
+        if let url = URL(string: normalizeImageURL(image)), normalizeImageURL(image).hasPrefix("http") {
+            AsyncImage(url: url) { phase in
+                if let img = phase.image {
+                    img.resizable().scaledToFill()
+                } else if phase.error != nil {
+                    Color.clear
+                } else {
+                    Color.gray.opacity(0.12)
                 }
             }
+        } else {
+            Color.clear
         }
     }
     func toggle(group: JSONValue, id: String) {
