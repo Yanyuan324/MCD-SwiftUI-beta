@@ -1909,8 +1909,8 @@ struct SettingsView: View {
                     Button {
                         let qq = "31374019"
                         let urls = [
-                            "mqqwpa://im/chat?chat_type=wpa&uin=\(qq)&version=1&src_type=web",
-                            "mqq://im/chat?chat_type=wpa&uin=\(qq)&version=1&src_type=web"
+                            "mqqapi://card/show_pslcard?src_type=internal&version=1&uin=\(qq)&card_type=person&source=sharecard",
+                            "mqq://card/show_pslcard?src_type=internal&version=1&uin=\(qq)&card_type=person&source=sharecard"
                         ].compactMap(URL.init(string:))
                         if let url = urls.first(where: { UIApplication.shared.canOpenURL($0) }) {
                             UIApplication.shared.open(url)
