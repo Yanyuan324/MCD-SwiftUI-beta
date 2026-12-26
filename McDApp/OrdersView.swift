@@ -39,6 +39,7 @@ func normalizeImageURL(_ raw: String) -> String {
     var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         .replacingOccurrences(of: "\\/", with: "/")
     s = s.trimmingCharacters(in: CharacterSet(charactersIn: "\"'[]()<>"))
+    if s.hasPrefix("asset:") { return s }
     if s.isEmpty || ["null", "none", "default", "false", "0"].contains(s.lowercased()) { return "" }
     let lower = s.lowercased()
     let storeLike = lower.contains("store") || lower.contains("restaurant") || lower.contains("shop")
@@ -289,7 +290,11 @@ struct ProductImageView: View {
     let image: String
     var size: CGFloat = 64
     var body: some View {
-        if let url = URL(string: normalizeImageURL(image)), normalizeImageURL(image).hasPrefix("http") {
+        if image.hasPrefix("asset:") {
+            Image(String(image.dropFirst(6)))
+                .resizable().scaledToFit()
+                .frame(width: size, height: size)
+        } else if let url = URL(string: normalizeImageURL(image)), normalizeImageURL(image).hasPrefix("http") {
             AsyncImage(url: url) { img in img.resizable().scaledToFill() }
                 placeholder: { Color.gray.opacity(0.12) }
                 .frame(width: size, height: size)
