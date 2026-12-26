@@ -517,7 +517,7 @@ final class AppStore: ObservableObject {
         payURL = nil
         payRequest = nil
         loadMenu()
-        selectedTab = 1
+        selectedTab = 0
     }
 
     func loadMine() {
@@ -566,16 +566,12 @@ struct ContentView: View {
             OrderView()
                 .tabItem { Label("点餐", systemImage: "bag") }
                 .tag(0)
-            CartView()
-                .tabItem { Label("购物车", systemImage: "cart") }
-                .badge(store.cartCount)
-                .tag(1)
             MineView()
                 .tabItem { Label("我的", systemImage: "person") }
-                .tag(2)
+                .tag(1)
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }
-                .tag(3)
+                .tag(2)
         }
         .overlay {
             if store.busy && !(store.selectedTab == 0 && store.selectedStore == nil) {
@@ -621,7 +617,7 @@ struct OrderView: View {
                     VStack(spacing: 16) {
                         Image(systemName: "key").font(.largeTitle).foregroundStyle(.orange)
                         Text("先去设置页填 MCP Token").font(.headline)
-                        Button("去设置") { store.selectedTab = 3 }
+                        Button("去设置") { store.selectedTab = 2 }
                             .buttonStyle(.borderedProminent).tint(.orange)
                     }
                 } else {
@@ -792,6 +788,7 @@ struct MenuView: View {
     @State private var showCart = false
     @State private var detailMeal: Meal?
     @State private var showAddress = false
+    @State private var showSelected = false
 
     var categories: [String] {
         var seen: [String] = []
@@ -911,23 +908,106 @@ struct MenuView: View {
         .navigationTitle("菜单")
         .navigationBarBackButtonHidden(true)
         .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(formatPrice(store.cartTotal))
-                        .font(.headline).foregroundStyle(.orange)
-                    Text("已选 \(store.cartCount) 件")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("结算") { showCart = true }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .disabled(store.cartCount == 0)
+        .overlay {
+            if showSelected {
+                Color.black.opacity(0.35)
+                    .ignoresSafeArea()
+                    .onTapGesture { showSelected = false }
             }
-            .padding(.horizontal)
-            .padding(.vertical, 10)
-            .background(.bar)
+        }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 0) {
+                if showSelected {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            Text("已选餐品").font(.headline)
+                            Spacer()
+                            Button {
+                                store.cartItems = []
+                                showSelected = false
+                            } label: {
+                                Label("清空", systemImage: "trash")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal)
+                        .padding(.vertical, 12)
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                ForEach(store.cartItems) { item in
+                                    HStack(spacing: 12) {
+                                        ProductImageView(image: item.meal.image, size: 52)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.meal.name).font(.subheadline).lineLimit(2)
+                                            if !item.specText.isEmpty {
+                                                Text(item.specText).font(.caption)
+                                                    .foregroundStyle(.secondary).lineLimit(2)
+                                            }
+                                            Text(formatPrice((item.meal.price ?? 0) + item.extraPrice))
+                                                .font(.subheadline).foregroundStyle(.orange)
+                                        }
+                                        Spacer()
+                                        Stepper(value: Binding(
+                                            get: { item.quantity },
+                                            set: { qty in
+                                                if qty <= 0 {
+                                                    store.cartItems.removeAll { $0.id == item.id }
+                                                    if store.cartItems.isEmpty { showSelected = false }
+                                                } else if let i = store.cartItems.firstIndex(where: { $0.id == item.id }) {
+                                                    store.cartItems[i].quantity = qty
+                                                }
+                                            }
+                                        ), in: 0...20) {
+                                            Text("\(item.quantity)")
+                                        }
+                                        .fixedSize()
+                                    }
+                                    .padding(.horizontal)
+                                    .padding(.vertical, 8)
+                                    Divider().padding(.leading, 80)
+                                }
+                                if store.cartItems.isEmpty {
+                                    Text("还没选餐品").foregroundStyle(.secondary)
+                                        .padding(.vertical, 24)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 340)
+                    }
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .shadow(radius: 8)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                HStack {
+                    Button {
+                        withAnimation { showSelected.toggle() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "cart.fill").foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(formatPrice(store.cartTotal))
+                                    .font(.headline).foregroundStyle(.orange)
+                                Text("已选 \(store.cartCount) 件")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Image(systemName: showSelected ? "chevron.down" : "chevron.up")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(store.cartCount == 0)
+                    Spacer()
+                    Button("去结算") { showSelected = false; showCart = true }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .disabled(store.cartCount == 0)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 10)
+                .background(.bar)
+            }
         }
         .sheet(isPresented: $showCart) { CartView() }
         .sheet(item: $detailMeal) { meal in MealDetailView(meal: meal) }
@@ -1161,7 +1241,7 @@ struct CartView: View {
                     }
                 }
             }
-            .navigationTitle("购物车")
+            .navigationTitle("结算")
             .sheet(isPresented: $showAddress) { DeliveryAddressView() }
             .sheet(item: $store.payRequest) { req in
                 PaySheetView(url: req.url)
