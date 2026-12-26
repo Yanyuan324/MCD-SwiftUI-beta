@@ -1155,6 +1155,7 @@ final class AppStore: ObservableObject {
         func walkCategory(_ cat: JSONValue, depth: Int) {
             guard depth < 4 else { return }
             let catName = cat.str(["name", "categoryName", "title", "label"])
+            if catName == "我的常点" { return }
             let category = catName.isEmpty ? "全部" : catName
             for key in ["meals", "products", "items", "mealList", "productList", "goodsList", "list"] {
                 for item in cat.dict[key]?.list ?? [] {
@@ -1179,25 +1180,6 @@ final class AppStore: ObservableObject {
             if let dict = data.dict[key]?.dict, !dict.isEmpty { categoryList = Array(dict.values); break }
         }
         for cat in categoryList { walkCategory(cat, depth: 0) }
-        // 我的常点 data.frequent（单对象或数组，内含餐品编码列表）
-        var frequentMeals: [Meal] = []
-        if let frequent = data.dict["frequent"] ?? data.dict["frequentMeals"] ?? data.dict["myFrequent"] {
-            let before = out.count
-            let containers = frequent.list.isEmpty ? [frequent] : frequent.list
-            for box in containers {
-                for key in ["meals", "products", "items", "mealList", "productList", "list"] {
-                    for item in box.dict[key]?.list ?? [] {
-                        makeMeal(code: codeOf(item), category: "我的常点", item: item, extraTags: tagsOf(item))
-                    }
-                }
-                let single = codeOf(box)
-                if !single.isEmpty { makeMeal(code: single, category: "我的常点", item: box) }
-            }
-            if out.count > before {
-                frequentMeals = Array(out[before...])
-                out.removeSubrange(before...)
-            }
-        }
         // 详情表里没被任何分类收录、但有名称和价格的餐品补进「更多餐品」，避免官方有、本 App 没有
         for (code, d) in detailMap where !seenCodes.contains(code) {
             let name = d.str(["name", "productName", "mealName", "title", "goodsName"])
@@ -1205,7 +1187,6 @@ final class AppStore: ObservableObject {
             guard !name.isEmpty, let price, price > 0 else { continue }
             makeMeal(code: code, category: "更多餐品", item: d)
         }
-        out = frequentMeals + out
         if out.isEmpty {
             func walk(_ value: JSONValue, depth: Int) {
                 guard depth < 7 else { return }
