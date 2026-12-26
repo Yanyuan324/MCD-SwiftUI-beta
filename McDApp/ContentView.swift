@@ -775,6 +775,9 @@ final class AppStore: ObservableObject {
             }
             if !catName.isEmpty && !img.isEmpty { catImgs[catName] = img }
         }
+        for m in meals where catImgs[m.category] == nil && !m.image.isEmpty {
+            catImgs[m.category] = normalizeImageURL(m.image)
+        }
         categoryImages = catImgs
         if meals.isEmpty {
             let msg = r.str(["message"])
@@ -935,9 +938,22 @@ final class AppStore: ObservableObject {
 
     static func parseMeals(_ root: JSONValue) -> [Meal] {
         let data = root.dict["data"] ?? root
-        let detailMap = data.dict["meals"]?.dict ?? [:]
+        // 详情表：data.meals 映射表为主，兼容数组/别名键
+        var detailMap: [String: JSONValue] = [:]
+        for key in ["meals", "mealMap", "products", "productMap", "items", "goods"] {
+            guard let v = data.dict[key] else { continue }
+            if !v.dict.isEmpty { detailMap = v.dict; break }
+            if !v.list.isEmpty {
+                for d in v.list {
+                    let c = d.str(["code", "productCode", "mealCode", "itemCode", "id"])
+                    if !c.isEmpty { detailMap[c] = d }
+                }
+                if !detailMap.isEmpty { break }
+            }
+        }
         var out: [Meal] = []
-        var seen = Set<String>()
+        var seenInCategory = Set<String>()
+        var seenCodes = Set<String>()
         func tagsOf(_ v: JSONValue) -> [String] {
             var tags: [String] = []
             for key in ["tags", "tagList", "labels", "labelList", "badges", "features"] {
@@ -953,34 +969,97 @@ final class AppStore: ObservableObject {
             }
             return Array(tags.prefix(3))
         }
-        func makeMeal(code: String, category: String, extraTags: [String] = []) {
-            guard !code.isEmpty, !seen.contains(code), let d = detailMap[code] else { return }
-            let name = d.str(["name", "productName", "mealName", "title"])
+        // item 为分类里的条目（可能只有 code+tags，也可能自带名称/价格）；详情表缺失时用条目自身字段兜底，不丢品
+        func makeMeal(code rawCode: String, category: String, item: JSONValue? = nil, extraTags: [String] = []) {
+            let code = rawCode.trimmingCharacters(in: .whitespaces)
+            guard !code.isEmpty else { return }
+            let seenKey = category + "|" + code
+            guard !seenInCategory.contains(seenKey) else { return }
+            let d = detailMap[code] ?? item ?? .null
+            var name = d.str(["name", "productName", "mealName", "title", "goodsName"])
+            if name.isEmpty, let item { name = item.str(["name", "productName", "mealName", "title", "goodsName"]) }
             guard !name.isEmpty else { return }
-            seen.insert(code)
-            let price = d.field(["currentPrice", "price", "salePrice"])?.number
-            let original = d.field(["originalPrice", "originPrice", "marketPrice", "listPrice"])?.number
+            seenInCategory.insert(seenKey)
+            seenCodes.insert(code)
+            var price = d.field(["currentPrice", "price", "salePrice", "sellPrice"])?.number
+            if price == nil, let item { price = item.field(["currentPrice", "price", "salePrice", "sellPrice"])?.number }
+            var original = d.field(["originalPrice", "originPrice", "marketPrice", "listPrice"])?.number
+            if original == nil, let item { original = item.field(["originalPrice", "originPrice", "marketPrice", "listPrice"])?.number }
             var tags = extraTags
             for t in tagsOf(d) where !tags.contains(t) { tags.append(t) }
             var img = d.str(["image", "imageUrl", "imageURL", "productImage", "productImageUrl",
                              "mealImage", "mainImage", "pic", "picUrl", "picture", "pictureUrl",
                              "img", "imgUrl", "photo", "thumbnail", "icon", "cover"])
             if normalizeImageURL(img).isEmpty { img = findImageURL(d) }
-            out.append(Meal(id: code, code: code, name: name, price: price ?? original,
+            if normalizeImageURL(img).isEmpty, let item {
+                img = item.str(["image", "imageUrl", "productImage", "pic", "picUrl", "img", "imgUrl", "photo", "thumbnail", "icon", "cover"])
+                if normalizeImageURL(img).isEmpty { img = findImageURL(item) }
+            }
+            out.append(Meal(id: seenKey, code: code, name: name, price: price ?? original,
                             image: img, category: category,
                             tags: Array(tags.prefix(3)),
                             originalPrice: (original != nil && price != nil && original! > price!) ? original : nil))
         }
-        for cat in data.dict["categories"]?.list ?? [] {
-            let catName = cat.str(["name", "categoryName", "title"])
-            for item in cat.dict["meals"]?.list ?? [] {
-                makeMeal(code: item.str(["code", "productCode"]), category: catName.isEmpty ? "全部" : catName,
-                         extraTags: tagsOf(item))
+        func codeOf(_ item: JSONValue) -> String {
+            if case .string(let s) = item { return s }
+            if case .number = item { return item.text }
+            return item.str(["code", "productCode", "mealCode", "itemCode", "goodsCode", "id", "productId"])
+        }
+        // 递归分类：兼容嵌套子分类和多种餐品列表键名
+        func walkCategory(_ cat: JSONValue, depth: Int) {
+            guard depth < 4 else { return }
+            let catName = cat.str(["name", "categoryName", "title", "label"])
+            let category = catName.isEmpty ? "全部" : catName
+            for key in ["meals", "products", "items", "mealList", "productList", "goodsList", "list"] {
+                for item in cat.dict[key]?.list ?? [] {
+                    makeMeal(code: codeOf(item), category: category, item: item, extraTags: tagsOf(item))
+                }
+            }
+            for key in ["subCategories", "subcategories", "children", "childCategories", "categories"] {
+                for sub in cat.dict[key]?.list ?? [] {
+                    // children 里混着餐品时按餐品处理，带餐品列表的按子分类处理
+                    let hasMeals = ["meals", "products", "items", "mealList", "productList"].contains { !(sub.dict[$0]?.list ?? []).isEmpty }
+                    if hasMeals || sub.dict["subCategories"] != nil {
+                        walkCategory(sub, depth: depth + 1)
+                    } else {
+                        makeMeal(code: codeOf(sub), category: category, item: sub, extraTags: tagsOf(sub))
+                    }
+                }
             }
         }
-        if out.isEmpty {
-            for (code, _) in detailMap { makeMeal(code: code, category: "全部") }
+        var categoryList: [JSONValue] = []
+        for key in ["categories", "categoryList", "menuCategories", "catalogs"] {
+            if let list = data.dict[key]?.list, !list.isEmpty { categoryList = list; break }
+            if let dict = data.dict[key]?.dict, !dict.isEmpty { categoryList = Array(dict.values); break }
         }
+        for cat in categoryList { walkCategory(cat, depth: 0) }
+        // 我的常点 data.frequent（单对象或数组，内含餐品编码列表）
+        var frequentMeals: [Meal] = []
+        if let frequent = data.dict["frequent"] ?? data.dict["frequentMeals"] ?? data.dict["myFrequent"] {
+            let before = out.count
+            let containers = frequent.list.isEmpty ? [frequent] : frequent.list
+            for box in containers {
+                for key in ["meals", "products", "items", "mealList", "productList", "list"] {
+                    for item in box.dict[key]?.list ?? [] {
+                        makeMeal(code: codeOf(item), category: "我的常点", item: item, extraTags: tagsOf(item))
+                    }
+                }
+                let single = codeOf(box)
+                if !single.isEmpty { makeMeal(code: single, category: "我的常点", item: box) }
+            }
+            if out.count > before {
+                frequentMeals = Array(out[before...])
+                out.removeSubrange(before...)
+            }
+        }
+        // 详情表里没被任何分类收录、但有名称和价格的餐品补进「更多餐品」，避免官方有、本 App 没有
+        for (code, d) in detailMap where !seenCodes.contains(code) {
+            let name = d.str(["name", "productName", "mealName", "title", "goodsName"])
+            let price = d.field(["currentPrice", "price", "salePrice", "sellPrice"])?.number
+            guard !name.isEmpty, let price, price > 0 else { continue }
+            makeMeal(code: code, category: "更多餐品", item: d)
+        }
+        out = frequentMeals + out
         if out.isEmpty {
             func walk(_ value: JSONValue, depth: Int) {
                 guard depth < 7 else { return }
@@ -988,9 +1067,9 @@ final class AppStore: ObservableObject {
                 case .object(let d):
                     let code = value.str(["productCode", "code", "mealCode"])
                     let name = value.str(["productName", "name", "mealName"])
-                    if !code.isEmpty && !name.isEmpty && !seen.contains(code) {
-                        seen.insert(code)
-                        out.append(Meal(id: code, code: code, name: name,
+                    if !code.isEmpty && !name.isEmpty && !seenCodes.contains(code) {
+                        seenCodes.insert(code)
+                        out.append(Meal(id: "全部|" + code, code: code, name: name,
                                         price: value.field(["currentPrice", "price", "salePrice"])?.number,
                                         image: value.str(["image", "imageUrl", "picUrl"]), category: "全部"))
                     }
