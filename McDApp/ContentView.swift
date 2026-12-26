@@ -305,8 +305,10 @@ final class AppStore: ObservableObject {
     @Published var currentMealPeriod: MealPeriod?
     @Published var nextMealPeriod: MealPeriod?
     @Published var mealPeriodWarning: String?
+    @Published var mealPeriodFinalWarning: String?
     var mealPeriodTask: Task<Void, Never>?
     var warnedMealPeriodKeys: Set<String> = []
+    var warnedFinalMealPeriodKeys: Set<String> = []
     @Published var meals: [Meal] = []
     @Published var categoryImages: [String: String] = [:]
     @Published var pickupCartItems: [CartItem] = [] {
@@ -561,11 +563,14 @@ final class AppStore: ObservableObject {
                 }
                 if let current = self.currentMealPeriod {
                     let remain = current.end.timeIntervalSince(now)
-                    if remain <= 300 {
+                    if remain <= 60 {
+                        self.warnMealPeriodEndingInOneMinute(current)
+                    } else if remain <= 300 {
                         self.warnMealPeriodEndingSoon(current)
                     }
-                    // 睡到「剩 5 分钟」或时段结束，哪个先到；最多睡 1 小时防系统时钟变化
+                    // 睡到「剩 5 分钟」「剩 1 分钟」或时段结束，哪个先到；最多睡 1 小时防系统时钟变化
                     let wake = remain > 300 ? current.end.addingTimeInterval(-300)
+                               : remain > 60 ? current.end.addingTimeInterval(-60)
                                             : current.end.addingTimeInterval(1)
                     let sleep = min(max(wake.timeIntervalSince(now), 1), 3600)
                     try? await Task.sleep(nanoseconds: UInt64(sleep * 1_000_000_000))
@@ -599,13 +604,26 @@ final class AppStore: ObservableObject {
         mealPeriodWarning = "\(period.name)时段还剩约 5 分钟，\(period.endText) 后切到\(nextName)，菜单会自动刷新，\(period.name)餐品可能失效。想吃这时段的尽快下单哦"
     }
 
-    // 回前台时检查：后台期间跨了时段就刷新；正好剩 5 分钟内也提醒
+    func warnMealPeriodEndingInOneMinute(_ period: MealPeriod) {
+        let key = mealPeriodKey(period)
+        guard !warnedFinalMealPeriodKeys.contains(key) else { return }
+        warnedFinalMealPeriodKeys.insert(key)
+        warnedMealPeriodKeys.insert(key)
+        mealPeriodWarning = nil
+        let nextName = nextMealPeriod?.name ?? "下一时段"
+        mealPeriodFinalWarning = "\(period.name)时段仅剩 1 分钟，\(period.endText) 后切到\(nextName)，菜单会自动刷新，\(period.name)餐品可能失效。想吃这时段的现在就下单哦"
+    }
+
+    // 回前台时检查：后台期间跨了时段就刷新；正好剩 5 分钟/1 分钟内也提醒
     func checkMealPeriodOnActive() {
         guard selectedStore != nil else { return }
         updateCurrentMealPeriod()
-        if let current = currentMealPeriod, current.end.timeIntervalSinceNow <= 300,
-           current.end.timeIntervalSinceNow > 0 {
-            warnMealPeriodEndingSoon(current)
+        if let current = currentMealPeriod, current.end.timeIntervalSinceNow > 0 {
+            if current.end.timeIntervalSinceNow <= 60 {
+                warnMealPeriodEndingInOneMinute(current)
+            } else if current.end.timeIntervalSinceNow <= 300 {
+                warnMealPeriodEndingSoon(current)
+            }
         }
         scheduleMealPeriodMonitoring()
         if reservationDate == nil, !meals.isEmpty, let current = currentMealPeriod {
@@ -2393,6 +2411,59 @@ final class AppStore: ObservableObject {
     }
 }
 
+struct MealPeriodWarningToastView: View {
+    let text: String
+    let isFinal: Bool
+    let dismiss: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var jumped = false
+    @State private var reddened = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: isFinal ? "alarm.fill" : "clock.fill")
+                .font(.system(size: isFinal ? 34 : 28, weight: .semibold))
+                .foregroundStyle(isFinal && reddened ? Color.red : Color.orange)
+                .scaleEffect(jumped ? 1.12 : 1)
+                .rotationEffect(.degrees(jumped ? -6 : 6))
+                .offset(y: jumped ? -6 : 0)
+                .frame(width: 40, height: 44)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(isFinal ? "仅剩 1 分钟" : "时段快结束了")
+                    .font(.subheadline.bold())
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: 320, alignment: .leading)
+        .background(Design.card.opacity(0.97), in: RoundedRectangle(cornerRadius: Design.cardRadius))
+        .shadow(color: .black.opacity(0.16), radius: 12, y: 5)
+        .allowsHitTesting(false)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .onAppear {
+            if isFinal {
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                if reduceMotion {
+                    reddened = true
+                } else {
+                    withAnimation(.easeInOut(duration: 2.4)) { reddened = true }
+                    withAnimation(.easeInOut(duration: 0.32).repeatForever(autoreverses: true)) {
+                        jumped = true
+                    }
+                }
+            }
+        }
+        .task {
+            try? await Task.sleep(nanoseconds: isFinal ? 12_000_000_000 : 8_000_000_000)
+            if !Task.isCancelled { dismiss() }
+        }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.scenePhase) var scenePhase
@@ -2561,14 +2632,27 @@ struct ContentView: View {
         } message: {
             Text((store.pendingDeliverySync?.issues ?? []).joined(separator: "\n"))
         }
-        .alert("时段快结束了", isPresented: Binding(
-            get: { store.mealPeriodWarning != nil },
-            set: { if !$0 { store.mealPeriodWarning = nil } }
-        )) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text(store.mealPeriodWarning ?? "")
+        .overlay(alignment: .bottomLeading) {
+            if let text = store.mealPeriodFinalWarning {
+                MealPeriodWarningToastView(text: text, isFinal: true) {
+                    store.mealPeriodFinalWarning = nil
+                }
+                .id(text)
+                .padding(.leading, 12)
+                .padding(.bottom, 148)
+                .allowsHitTesting(false)
+            } else if let text = store.mealPeriodWarning {
+                MealPeriodWarningToastView(text: text, isFinal: false) {
+                    store.mealPeriodWarning = nil
+                }
+                .id(text)
+                .padding(.leading, 12)
+                .padding(.bottom, 148)
+                .allowsHitTesting(false)
+            }
         }
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: store.mealPeriodFinalWarning)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: store.mealPeriodWarning)
         .alert("付好了吗？", isPresented: $store.showPayReturnPrompt) {
             Button("去看订单") {
                 store.selectedTab = 1
