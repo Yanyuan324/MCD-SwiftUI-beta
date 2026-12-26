@@ -567,7 +567,9 @@ struct ContentView: View {
                 .tag(3)
         }
         .overlay {
-            if store.busy { ProgressView().scaleEffect(1.4) }
+            if store.busy && !(store.selectedTab == 0 && store.selectedStore == nil) {
+                ProgressView().scaleEffect(1.4)
+            }
         }
         .alert("提示", isPresented: Binding(
             get: { store.errorText != nil && store.payRequest == nil },
@@ -616,6 +618,7 @@ struct OrderView: View {
                         if locating || !attempted {
                             ProgressView().scaleEffect(1.4)
                             Text("正在定位最近的餐厅…").foregroundStyle(.secondary)
+                                .padding(.top, 8)
                         } else {
                             Image(systemName: "location.slash").font(.largeTitle).foregroundStyle(.orange)
                             Text("没定位到餐厅").font(.headline)
@@ -630,6 +633,7 @@ struct OrderView: View {
                             .buttonStyle(.bordered)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding()
                 }
             }
