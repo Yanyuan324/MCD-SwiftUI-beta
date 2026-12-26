@@ -1843,12 +1843,20 @@ final class AppStore: ObservableObject {
         }
         categoryImages = catImgs
         if parsed.isEmpty {
-            let msg = r.str(["message"])
-            let raw = r.dict["_text"]?.text ?? ""
-            menuLoadError = meals.isEmpty
-                ? "菜单没解析出来。" + (msg.isEmpty ? "" : "服务器说：\(msg)。") + (raw.isEmpty ? "" : "返回摘要：\(raw.prefix(300))")
-                : "菜单刷新没解析出来，先看旧菜单"
-            if meals.isEmpty { errorText = menuLoadError }
+            if let selected = selectedStore, !selected.isOpen, reservationDate == nil {
+                // 打烊时 MCP 菜单接口不给菜单，这不是解析失败
+                menuLoadError = nil
+                errorText = nil
+                AppLog.log("menu", "餐厅暂不营业，MCP 菜单为空")
+                supplementCloudMenu()
+            } else {
+                let msg = r.str(["message"])
+                let raw = r.dict["_text"]?.text ?? ""
+                menuLoadError = meals.isEmpty
+                    ? "菜单没解析出来。" + (msg.isEmpty ? "" : "服务器说：\(msg)。") + (raw.isEmpty ? "" : "返回摘要：\(raw.prefix(300))")
+                    : "菜单刷新没解析出来，先看旧菜单"
+                if meals.isEmpty { errorText = menuLoadError }
+            }
         } else {
             // 时段和上次加载菜单时不一样了（到点刷新/后台回来/重进 App），清掉失效餐品
             updateCurrentMealPeriod()
