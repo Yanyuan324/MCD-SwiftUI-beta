@@ -384,6 +384,17 @@ struct OrdersView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    if store.ordersHasMore || store.mallOrdersHasMore {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("加载更多订单…").foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                        .onAppear { store.loadMoreOrders() }
+                    } else if !entries.isEmpty {
+                        Text("没有更多了").font(.caption).foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
+                    }
                 }
             }
             .padding(.vertical, 12)
