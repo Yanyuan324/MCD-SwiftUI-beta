@@ -57,7 +57,6 @@ final class McdNativeWalletBridge: ObservableObject {
     @Published var cloudAddresses: [McdCloudAddress] = []
     @Published var cloudBadges: McdCloudBadgeSummary?
     @Published var cloudCoupons: [McdCloudCoupon] = []
-    @Published var cloudFavorites: [McdCloudFavoriteStore] = []
     @Published var cloudMenuCategories: [McdCloudMenuCategory] = []
     @Published var cloudStatus: String?
     private var cloudGeneration = 0
@@ -379,7 +378,6 @@ final class McdNativeWalletBridge: ObservableObject {
         cloudAddresses = []
         cloudBadges = nil
         cloudCoupons = []
-        cloudFavorites = []
         cloudMenuCategories = []
         cloudStatus = nil
     }
@@ -422,7 +420,7 @@ final class McdNativeWalletBridge: ObservableObject {
     //
     // 本 App 与官方 App 是单会话，登录会把官方 App 挤下线，所以云端展示
     // 数据尽量走本地缓存、少发请求。TTL 按实时性分档：
-    // 资料 6 小时、徽章 24 小时、收藏 24 小时（变化慢）；
+    // 资料 6 小时、徽章 24 小时（变化慢）；
     // 地址 6 小时（下单要用，不能太旧，改地址后靠强制刷新）；
     // 优惠券 30 分钟、订单第一页 30 分钟（状态会变）；
     // 菜单补全 30 分钟且按餐厅+日期+时段+堂食外卖分开存（价格/售罄实时性高）。
@@ -556,19 +554,6 @@ final class McdNativeWalletBridge: ObservableObject {
         }
     }
 
-    func loadCloudFavorites(latitude: Double?, longitude: Double?, force: Bool = false) async {
-        if !force, let cached = cloudCacheRead(
-            [McdCloudFavoriteStore].self, key: "favorites", ttl: 24 * 3600, label: "收藏餐厅") {
-            cloudFavorites = cached
-            return
-        }
-        cloudFavorites = []
-        if let stores = await cloudCall({ try await $0.cloudFavoriteStores(latitude: latitude, longitude: longitude) }) {
-            cloudFavorites = stores
-            cloudCacheWrite(stores, key: "favorites")
-            AppLog.log("cloud", "收藏餐厅读取成功，\(stores.count) 家")
-        }
-    }
 
     func loadCloudMenu(storeCode: String, date: String, time: String, dayPartCode: Int, orderType: Int, force: Bool = false) async {
         // 菜单实时性高：30 分钟，且按餐厅+日期+时段+堂食外卖分开缓存
