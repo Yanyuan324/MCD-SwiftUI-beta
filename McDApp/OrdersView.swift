@@ -251,7 +251,7 @@ func extractMallOrderItems(_ r: JSONValue) -> [JSONValue] {
         }
     }
     if let best = candidates.max(by: { $0.count < $1.count }) { return best }
-    return findArrays(r).max(by: { $0.count < $1.count }) ?? []
+    return []
 }
 
 let mallNameKeys = ["spuName", "productName", "goodsName", "skuName", "itemName",
@@ -438,21 +438,30 @@ struct OrdersView: View {
     @State private var categoryFilter: String?
 
     var orders: [OrderInfo] { store.orders.map(parseOrder) }
-    var mallOrders: [MallOrderInfo] { store.mallOrders.map(parseMallOrder) }
+    var mallOrders: [MallOrderInfo] {
+        store.mallOrders.map(parseMallOrder).filter {
+            !$0.products.isEmpty || !$0.status.isEmpty || !$0.createTime.isEmpty
+                || ($0.points ?? 0) > 0 || ($0.amount ?? 0) > 0
+        }
+    }
     var entries: [OrderEntry] {
         let base: [OrderEntry]
         switch tab {
         case 1: base = orders.map(OrderEntry.meal)
         case 2: base = mallOrders.map(OrderEntry.mall)
         default:
-            base = (orders.map(OrderEntry.meal) + mallOrders.map(OrderEntry.mall))
-                .enumerated()
-                .sorted { a, b in
-                    a.element.timeValue != b.element.timeValue
-                        ? a.element.timeValue > b.element.timeValue
-                        : a.offset < b.offset
-                }
-                .map { $0.element }
+            let mealTimes = orders.map { orderTimeValue($0.createTime) }.filter { $0 > 0 }
+            var combined: [(entry: OrderEntry, time: Double, offset: Int)] =
+                orders.enumerated().map { (OrderEntry.meal($0.element), orderTimeValue($0.element.createTime), $0.offset) }
+            combined += mallOrders.enumerated().map { i, o in
+                let t = orderTimeValue(o.createTime)
+                let effective = t > 0 ? t
+                    : (mealTimes.indices.contains(i) ? mealTimes[i] - 1 : (mealTimes.last ?? 0))
+                return (OrderEntry.mall(o), effective, orders.count + i)
+            }
+            base = combined
+                .sorted { a, b in a.time != b.time ? a.time > b.time : a.offset < b.offset }
+                .map { $0.entry }
         }
         guard let categoryFilter else { return base }
         return base.filter { entry in
@@ -667,12 +676,15 @@ struct OrdersView: View {
             }
             if order.products.isEmpty {
                 HStack {
-                    Text(order.createTime).font(.subheadline).foregroundStyle(.secondary)
+                    Text(order.createTime.isEmpty
+                         ? (order.orderId.isEmpty ? "商城订单" : "订单号 \(order.orderId)")
+                         : order.createTime)
+                        .font(.subheadline).foregroundStyle(.secondary)
                     Spacer()
                     if let pts = order.points, pts > 0 {
                         Text("\(pointsText(pts))积分").font(.headline).foregroundStyle(.primary)
-                    } else {
-                        Text(yuanText(order.amount)).font(.headline).foregroundStyle(.primary)
+                    } else if let amount = order.amount, amount > 0 {
+                        Text(yuanText(amount)).font(.headline).foregroundStyle(.primary)
                     }
                 }
             } else if !order.createTime.isEmpty {
