@@ -492,6 +492,11 @@ final class AppStore: ObservableObject {
             let expire = (data.dict["orderDetail"] ?? data).str(["expirePayTime"])
             if !expire.isEmpty { self.payExpireText = expire }
             if let url = URL(string: pay), pay.hasPrefix("http") {
+                if !orderId.isEmpty {
+                    var cache = UserDefaults.standard.dictionary(forKey: "payLinkCache") as? [String: String] ?? [:]
+                    cache[orderId] = pay
+                    UserDefaults.standard.set(cache, forKey: "payLinkCache")
+                }
                 self.lastOrderedFingerprint = self.cartFingerprint
                 self.payURL = url
                 self.errorText = nil
@@ -504,6 +509,44 @@ final class AppStore: ObservableObject {
                     ? "订单状态未知，请去麦当劳 App 我的订单核对，不要重复下单"
                     : "下单失败：\(msg)"
             }
+        }
+    }
+
+
+    func cachedPayLink(orderId: String) -> String {
+        let cache = UserDefaults.standard.dictionary(forKey: "payLinkCache") as? [String: String] ?? [:]
+        return cache[orderId] ?? ""
+    }
+
+    func openPay(orderId: String, detail: JSONValue?) {
+        var link = ""
+        if let detail {
+            let d = detail.dict["data"] ?? detail
+            link = d.str(["payH5Url", "payUrl", "payURL"])
+            if link.isEmpty { link = findString(detail, keyContains: "pay") ?? "" }
+        }
+        if link.isEmpty { link = cachedPayLink(orderId: orderId) }
+        if let url = URL(string: link), link.hasPrefix("http") {
+            payRequest = PayRequest(url: url)
+        } else {
+            errorText = "没拿到这单的支付链接，去麦当劳 App 我的订单里付款吧"
+        }
+    }
+
+    func cancelOrder(orderId: String) async -> Bool {
+        do {
+            let r = try await client.callTool(token: token, name: "cancel-order",
+                                              arguments: ["orderId": .string(orderId)])
+            let msg = r.str(["message"])
+            if r.dict["success"]?.text == "否" || (!msg.isEmpty && msg != "请求成功" && r.dict["data"] == nil) {
+                errorText = "取消失败：\(msg.isEmpty ? "接口没返回原因" : msg)"
+                return false
+            }
+            loadMine()
+            return true
+        } catch {
+            errorText = "取消失败：\(error.localizedDescription)"
+            return false
         }
     }
 
