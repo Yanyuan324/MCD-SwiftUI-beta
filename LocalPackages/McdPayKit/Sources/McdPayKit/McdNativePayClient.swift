@@ -268,6 +268,22 @@ public actor McdNativePayClient {
         return try await fetchState(orderId: orderId, payId: payId).summary
     }
 
+    /// Some MCP payment links only carry `orderId`. Resolve the cashier's
+    /// `payId` from the signed-in member's own official order before enabling
+    /// a payment button; never guess an identifier from another order.
+    public func resolvePayId(orderId: String) async throws -> String {
+        guard isValidID(orderId) else { throw McdNativePayError.invalidOrderOrPayID }
+        let value = try await api(
+            method: "GET", path: "/bff/order/orders/\(orderId)", business: ("1023", "202")
+        )
+        guard let order = value as? [String: Any],
+              let actualOrderID = text(order["orderId"]), actualOrderID == orderId,
+              let payId = text(order["payId"]), isValidID(payId) else {
+            throw McdNativePayError.orderSchemaChanged
+        }
+        return payId
+    }
+
     /// Read-only reconciliation for a previous native attempt, if this device
     /// has a journal entry for the order.
     public func reconcileRemembered(orderId: String, payId: String) async -> McdNativePaymentOutcome? {
