@@ -17,6 +17,7 @@ final class MCPClient {
     private var nextId = 1
     private var initialized = false
     private var sessionId: String?
+    private let lock = NSLock()
 
     func reset() {
         initialized = false
@@ -29,12 +30,19 @@ final class MCPClient {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        if let sid = sessionId { req.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id") }
+        lock.lock()
+        let sid = sessionId
+        lock.unlock()
+        if let sid { req.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id") }
         req.httpBody = try JSONEncoder().encode(JSONValue.object(body))
         req.timeoutInterval = 30
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw MCPError.message("网络异常") }
-        if let sid = http.value(forHTTPHeaderField: "Mcp-Session-Id") { sessionId = sid }
+        if let sid = http.value(forHTTPHeaderField: "Mcp-Session-Id") {
+            lock.lock()
+            sessionId = sid
+            lock.unlock()
+        }
         return (data, http)
     }
 
@@ -61,8 +69,10 @@ final class MCPClient {
     }
 
     private func rpc(token: String, method: String, params: [String: JSONValue]) async throws -> JSONValue {
+        lock.lock()
         let id = nextId
         nextId += 1
+        lock.unlock()
         let (data, http) = try await post(token: token, body: [
             "jsonrpc": .string("2.0"),
             "id": .number(Double(id)),
