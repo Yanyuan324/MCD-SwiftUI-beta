@@ -1317,7 +1317,8 @@ struct CartView: View {
         NavigationStack {
             List {
                 ForEach(store.cartItems) { item in
-                    HStack {
+                    HStack(spacing: 12) {
+                        ProductImageView(image: item.meal.image, size: 52)
                         VStack(alignment: .leading) {
                             Text(item.meal.name)
                             if !item.specText.isEmpty {
