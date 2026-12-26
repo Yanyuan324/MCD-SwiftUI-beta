@@ -906,7 +906,17 @@ struct TokenSetupView: View {
                 } header: {
                     Text("MCP Token")
                 } footer: {
-                    Text("首次使用先填 Token。Token 在 [open.mcd.cn/mcp](https://open.mcd.cn/mcp) 登录激活获取，代表你的会员身份，不要分享给任何人，只存在手机本地。")
+                    Text("首次使用先填 Token，填好才能正常使用。")
+                }
+                Section {
+                    Text("1. 打开 [open.mcd.cn/mcp](https://open.mcd.cn/mcp)")
+                    Text("2. 登录你的麦当劳账号")
+                    Text("3. 进控制台，点激活申请")
+                    Text("4. 复制 Token，粘贴到上面输入框")
+                } header: {
+                    Text("怎么获取 Token")
+                } footer: {
+                    Text("Token 代表你的会员身份，不要分享给任何人，只存在手机本地。")
                 }
             }
             .navigationTitle("欢迎使用麦当当")
