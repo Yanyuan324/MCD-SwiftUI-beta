@@ -3803,7 +3803,7 @@ struct ModificationSheet: View {
         if let url = URL(string: normalizeImageURL(image)), normalizeImageURL(image).hasPrefix("http") {
             AsyncImage(url: url) { phase in
                 if let img = phase.image {
-                    img.resizable().scaledToFill()
+                    img.resizable().scaledToFit()
                 } else if phase.error != nil {
                     Color.clear
                 } else {
