@@ -529,6 +529,12 @@ struct OrderDetailView: View {
         let s = d.str(["storeName", "restaurantName"])
         return s.isEmpty ? order.storeName : s
     }
+    var isCancelled: Bool { status.contains("已取消") || status.contains("取消") }
+    var cancelReason: String {
+        let r = d.str(["cancelReason", "cancelReasonName", "cancelDesc", "cancelDescription",
+                       "closeReason", "reason", "statusDesc", "orderStatusDesc"])
+        return r.isEmpty ? "订单已取消" : r
+    }
 
     var infoRows: [(String, String)] {
         let takeWay = d.dict["takeWay"]?.str(["title", "name"]) ?? ""
@@ -545,25 +551,41 @@ struct OrderDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Text(pickupCode.isEmpty ? "订单详情" : pickupCode)
-                            .font(.system(size: 44, weight: .bold))
-                        if !pickupCode.isEmpty {
-                            Text("取餐号")
-                                .font(.caption2).bold()
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(Color.red).foregroundStyle(.white)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                                .padding(.top, 8)
+                if isCancelled {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("已取消")
+                                .font(.system(size: 34, weight: .bold))
+                            Label(cancelReason, systemImage: "checkmark.circle")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        // 右上角装饰图位置预留，等确认生成图后再放
+                        Color.clear.frame(width: 120, height: 80)
+                    }
+                    .padding(.horizontal)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(pickupCode.isEmpty ? "订单详情" : pickupCode)
+                                .font(.system(size: 44, weight: .bold))
+                            if !pickupCode.isEmpty {
+                                Text("取餐号")
+                                    .font(.caption2).bold()
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Color.red).foregroundStyle(.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .padding(.top, 8)
+                            }
+                        }
+                        if !status.isEmpty {
+                            Label(status, systemImage: "checkmark.circle")
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    if !status.isEmpty {
-                        Label(status, systemImage: "checkmark.circle")
-                            .foregroundStyle(.secondary)
-                    }
+                    .padding(.horizontal)
                 }
-                .padding(.horizontal)
 
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .top) {
