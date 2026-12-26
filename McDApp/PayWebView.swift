@@ -13,6 +13,32 @@ func qrImage(from text: String) -> UIImage? {
     return UIImage(cgImage: cg)
 }
 
+/// 官方 jumpToApp 页面里的跳转 scheme，openCashierDesk=1 直达该订单收银台。
+func mcdCashierURL(orderId: String) -> URL? {
+    guard !orderId.isEmpty else { return nil }
+    let params = "{\"orderId\":\"\(orderId)\",\"openCashierDesk\":\"1\"}"
+    let encoded = params.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? params
+    return URL(string: "mcdapp://page?iosPageName=MCDOrderDetailViewController&androidPageName=ComponentOrder&androidPageAction=order_detail&harmonyPageName=OrderDetailPage&parameters=\(encoded)")
+}
+
+/// 立即打开麦当劳 App 该订单收银台；没装 App 或打不开时走 fallback（二维码页）。
+@MainActor
+func openMcdCashier(orderId: String, fallback: @escaping @MainActor () -> Void) {
+    guard let url = mcdCashierURL(orderId: orderId),
+          UIApplication.shared.canOpenURL(url) else {
+        fallback()
+        return
+    }
+    UIApplication.shared.open(url, options: [:]) { ok in
+        if !ok { Task { @MainActor in fallback() } }
+    }
+}
+
+func orderIdFromPayURL(_ url: URL) -> String {
+    URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?.first(where: { $0.name == "orderId" })?.value ?? ""
+}
+
 struct PaySheetView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.openURL) var openURL
@@ -44,11 +70,13 @@ struct PaySheetView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                         .shadow(radius: 4)
                 }
-                Text("点下面按钮试着直接打开支付（可能唤起麦当劳 App 或微信）。\n不行就保存二维码，用微信扫一扫选相册图片，或用麦当劳 App 扫码付款。订单 15 分钟内付款有效。")
+                Text("点下面按钮直接去麦当劳 App 付款。\n不行就保存二维码，用微信扫一扫选相册图片，或用麦当劳 App 扫码付款。订单 15 分钟内付款有效。")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
-                Button("打开支付链接") { openURL(jumpURL) }
+                Button("打开麦当劳 App 付款") {
+                    openMcdCashier(orderId: orderIdFromPayURL(url)) { openURL(jumpURL) }
+                }
                     .buttonStyle(.borderedProminent)
                     .tint(.yellow)
                     .foregroundStyle(.black)
