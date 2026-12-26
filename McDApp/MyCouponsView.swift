@@ -12,7 +12,14 @@ struct MyCoupon: Identifiable {
     var productNames: [String] = []
     var isAvailable: Bool = true
     var unavailableReason: String = ""
-    var groupKey: String { name }
+    var canUseInStore: Bool = true
+    var canUseDelivery: Bool = true
+    var channelText: String {
+        if canUseInStore && canUseDelivery { return "到店、外送可用" }
+        if canUseDelivery { return "外送可用" }
+        return "到店可用"
+    }
+    var groupKey: String { "\(name)|\(canUseInStore)|\(canUseDelivery)" }
 }
 
 enum CouponFieldSupport {
@@ -394,6 +401,46 @@ enum CouponFieldSupport {
         return (true, "")
     }
 
+    // 渠道以 orderTypes 为准（实测 1=到店、2=外送，与 tags 的 pickup/delivery 完全对应）；
+    // 没有时退到 beTypes（1/3/4/5 为到店类、2 为外送）、tags 和单值字段。都判断不了时两边都显示，不藏券。
+    static func channels(_ item: JSONValue) -> (inStore: Bool, delivery: Bool) {
+        func numbers(_ keys: [String]) -> [Int] {
+            for key in keys {
+                guard let value = item.field([key]) else { continue }
+                let list = value.list.compactMap { $0.number.map(Int.init) }
+                if !list.isEmpty { return list }
+                if let n = value.number { return [Int(n)] }
+                let textNumbers = value.text.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+                if !textNumbers.isEmpty { return textNumbers }
+            }
+            return []
+        }
+        let orderTypes = numbers(["orderTypes"])
+        if orderTypes.contains(1) || orderTypes.contains(2) {
+            return (orderTypes.contains(1), orderTypes.contains(2))
+        }
+        let beTypes = numbers(["beTypes"])
+        if !beTypes.isEmpty {
+            return (beTypes.contains(where: { [1, 3, 4, 5].contains($0) }), beTypes.contains(2))
+        }
+        var tagValues: [String] = []
+        for tag in item.field(["tags"])?.list ?? [] {
+            tagValues.append(tag.str(["value", "label", "name"]).lowercased())
+        }
+        let tagInStore = tagValues.contains(where: { $0.contains("pickup") || $0.contains("到店") })
+        let tagDelivery = tagValues.contains(where: { $0.contains("delivery") || $0.contains("外送") })
+        if tagInStore || tagDelivery { return (tagInStore, tagDelivery) }
+        let orderType = numbers(["orderType"])
+        if orderType.contains(1) || orderType.contains(2) {
+            return (orderType.contains(1), orderType.contains(2))
+        }
+        let beType = numbers(["beType"])
+        if !beType.isEmpty {
+            return (beType.contains(where: { [1, 3, 4, 5].contains($0) }), beType.contains(2))
+        }
+        return (true, true)
+    }
+
     static func productInfo(_ item: JSONValue) -> (codes: [String], names: [String]) {
         let codeKeys: Set<String> = [
             "productcode", "mealcode", "goodscode", "itemcode", "skucode", "sku",
@@ -455,6 +502,12 @@ enum CouponFieldSupport {
     }
 }
 
+enum CouponChannelFilter: String, CaseIterable {
+    case all = "全部"
+    case inStore = "到店"
+    case delivery = "外送"
+}
+
 struct MyCouponsView: View {
     @EnvironmentObject var store: AppStore
     @State private var coupons: [MyCoupon] = []
@@ -463,10 +516,28 @@ struct MyCouponsView: View {
     @State private var expanded: Set<String> = []
     @State private var showUnavailable = false
     @State private var detailCoupon: MyCoupon?
+    @State private var channelFilter: CouponChannelFilter = .all
     @AppStorage("couponBigCard") private var couponBigCard = true
 
-    var availableCoupons: [MyCoupon] { coupons.filter { $0.isAvailable } }
-    var unavailableCoupons: [MyCoupon] { coupons.filter { !$0.isAvailable } }
+    var filteredCoupons: [MyCoupon] {
+        switch channelFilter {
+        case .all: return coupons
+        case .inStore: return coupons.filter { $0.canUseInStore }
+        case .delivery: return coupons.filter { $0.canUseDelivery }
+        }
+    }
+    var availableCoupons: [MyCoupon] { filteredCoupons.filter { $0.isAvailable } }
+    var unavailableCoupons: [MyCoupon] { filteredCoupons.filter { !$0.isAvailable } }
+    func channelCount(_ filter: CouponChannelFilter) -> Int {
+        switch filter {
+        case .all: return coupons.count
+        case .inStore: return coupons.filter { $0.canUseInStore }.count
+        case .delivery: return coupons.filter { $0.canUseDelivery }.count
+        }
+    }
+    var emptyText: String {
+        channelFilter == .all ? "暂无优惠券" : "暂无\(channelFilter.rawValue)优惠券"
+    }
 
     func groups(from filtered: [MyCoupon]) -> [(key: String, items: [MyCoupon])] {
         var order: [String] = []
@@ -494,6 +565,7 @@ struct MyCouponsView: View {
                 let couponTimes = CouponFieldSupport.times(item, desc: desc)
                 let product = CouponFieldSupport.productInfo(item)
                 let availability = CouponFieldSupport.availability(item)
+                let channels = CouponFieldSupport.channels(item)
                 out.append(MyCoupon(
                     id: uid,
                     name: name,
@@ -511,7 +583,9 @@ struct MyCouponsView: View {
                     productCodes: product.codes,
                     productNames: product.names,
                     isAvailable: availability.available,
-                    unavailableReason: availability.reason
+                    unavailableReason: availability.reason,
+                    canUseInStore: channels.inStore,
+                    canUseDelivery: channels.delivery
                 ))
             }
         }
@@ -555,6 +629,7 @@ struct MyCouponsView: View {
                 if !c.desc.isEmpty {
                     Text(c.desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
+                Text(c.channelText).font(.caption).foregroundStyle(.orange)
                 if !c.usableTime.isEmpty {
                     Text("可用时间：\(c.usableTime)").font(.caption).foregroundStyle(.secondary)
                 }
@@ -600,6 +675,7 @@ struct MyCouponsView: View {
                 if !c.desc.isEmpty {
                     Text(c.desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
+                Text(c.channelText).font(.caption).foregroundStyle(.orange)
                 if !c.usableTime.isEmpty {
                     Text("可用时间：\(c.usableTime)").font(.caption).foregroundStyle(.secondary)
                 }
@@ -653,14 +729,25 @@ struct MyCouponsView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+        Picker("优惠券分类", selection: $channelFilter) {
+            ForEach(CouponChannelFilter.allCases, id: \.self) { filter in
+                Text(coupons.isEmpty ? filter.rawValue : "\(filter.rawValue) \(channelCount(filter))")
+                    .tag(filter)
+            }
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Design.pageBackground)
         Group {
         if couponBigCard {
             ScrollView {
                 LazyVStack(spacing: 12) {
                     if loading && coupons.isEmpty {
                         HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }
-                    } else if coupons.isEmpty {
-                        Text("暂无优惠券").foregroundStyle(.secondary)
+                    } else if filteredCoupons.isEmpty {
+                        Text(emptyText).foregroundStyle(.secondary)
                     } else {
                         ForEach(groups(from: availableCoupons), id: \.key) { group in
                             if group.items.count == 1, let c = group.items.first {
@@ -713,8 +800,8 @@ struct MyCouponsView: View {
         List {
             if loading && coupons.isEmpty {
                 HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }
-            } else if coupons.isEmpty {
-                Text("暂无优惠券").foregroundStyle(.secondary)
+            } else if filteredCoupons.isEmpty {
+                Text(emptyText).foregroundStyle(.secondary)
             } else {
                 ForEach(groups(from: availableCoupons), id: \.key) { group in
                     if group.items.count == 1, let c = group.items.first {
@@ -774,6 +861,7 @@ struct MyCouponsView: View {
         }
         }
         }
+        }
         .navigationTitle("我的优惠券")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -821,6 +909,7 @@ struct CouponDetailView: View {
                     HStack(spacing: 8) {
                         Text(coupon.name).font(.title3.bold())
                     }
+                    Text(coupon.channelText).foregroundStyle(.orange)
                     if !coupon.desc.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("使用说明").font(.headline)
