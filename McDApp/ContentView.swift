@@ -81,6 +81,8 @@ struct Meal: Identifiable {
     let price: Double?
     let image: String
     let category: String
+    var tags: [String] = []
+    var originalPrice: Double? = nil
 }
 
 struct CartItem: Identifiable {
@@ -445,8 +447,10 @@ final class AppStore: ObservableObject {
             let data = r.dict["data"] ?? r
             for cat in data.dict["categories"]?.list ?? [] {
                 let catName = cat.str(["name", "categoryName", "title"])
-                // 只认分类自身对应的图片字段，不拿餐品图凑；没有就纯文字
-                let img = normalizeImageURL(cat.str(["image", "imageUrl", "picUrl", "icon", "iconUrl", "categoryImage"]))
+                var img = normalizeImageURL(cat.str(["image", "imageUrl", "picUrl", "icon", "iconUrl", "categoryImage"]))
+                if img.isEmpty, let first = self.meals.first(where: { $0.category == catName && !$0.image.isEmpty }) {
+                    img = normalizeImageURL(first.image)
+                }
                 if !catName.isEmpty && !img.isEmpty { catImgs[catName] = img }
             }
             self.categoryImages = catImgs
@@ -463,19 +467,40 @@ final class AppStore: ObservableObject {
         let detailMap = data.dict["meals"]?.dict ?? [:]
         var out: [Meal] = []
         var seen = Set<String>()
-        func makeMeal(code: String, category: String) {
+        func tagsOf(_ v: JSONValue) -> [String] {
+            var tags: [String] = []
+            for key in ["tags", "tagList", "labels", "labelList", "badges", "features"] {
+                for item in v.dict[key]?.list ?? [] {
+                    let raw = item.str(["name", "text", "label", "title", "tagName"])
+                    let t = raw.isEmpty ? item.text : raw
+                    if !t.isEmpty && t.count <= 12 && !tags.contains(t) { tags.append(t) }
+                }
+            }
+            for key in ["tag", "label", "badge"] {
+                let t = v.str([key])
+                if !t.isEmpty && t.count <= 12 && !tags.contains(t) { tags.append(t) }
+            }
+            return Array(tags.prefix(3))
+        }
+        func makeMeal(code: String, category: String, extraTags: [String] = []) {
             guard !code.isEmpty, !seen.contains(code), let d = detailMap[code] else { return }
             let name = d.str(["name", "productName", "mealName", "title"])
             guard !name.isEmpty else { return }
             seen.insert(code)
-            let price = d.field(["currentPrice", "price", "salePrice", "originalPrice"])?.number
-            out.append(Meal(id: code, code: code, name: name, price: price,
-                            image: d.str(["image", "imageUrl", "picUrl", "pictureUrl"]), category: category))
+            let price = d.field(["currentPrice", "price", "salePrice"])?.number
+            let original = d.field(["originalPrice", "originPrice", "marketPrice", "listPrice"])?.number
+            var tags = extraTags
+            for t in tagsOf(d) where !tags.contains(t) { tags.append(t) }
+            out.append(Meal(id: code, code: code, name: name, price: price ?? original,
+                            image: d.str(["image", "imageUrl", "picUrl", "pictureUrl"]), category: category,
+                            tags: Array(tags.prefix(3)),
+                            originalPrice: (original != nil && price != nil && original! > price!) ? original : nil))
         }
         for cat in data.dict["categories"]?.list ?? [] {
             let catName = cat.str(["name", "categoryName", "title"])
             for item in cat.dict["meals"]?.list ?? [] {
-                makeMeal(code: item.str(["code", "productCode"]), category: catName.isEmpty ? "全部" : catName)
+                makeMeal(code: item.str(["code", "productCode"]), category: catName.isEmpty ? "全部" : catName,
+                         extraTags: tagsOf(item))
             }
         }
         if out.isEmpty {
@@ -1367,84 +1392,115 @@ struct MenuView: View {
                         } label: {
                             VStack(spacing: 6) {
                                 if let img = store.categoryImages[cat], !img.isEmpty {
-                                    ProductImageView(image: img, size: 44)
+                                    ProductImageView(image: img, size: 48)
                                 }
                                 Text(cat)
-                                    .font(.subheadline)
+                                    .font(.caption)
+                                    .fontWeight(cat == currentCategory ? .bold : .regular)
                                     .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
                             .padding(.horizontal, 4)
-                            .background(cat == currentCategory ? Color.white : Color.gray.opacity(0.12))
-                            .foregroundStyle(cat == currentCategory ? .orange : .primary)
+                            .background(cat == currentCategory ? Color.white : Color.gray.opacity(0.08))
+                            .foregroundStyle(cat == currentCategory ? .red : .primary)
                         }
                     }
                 }
             }
-            .frame(width: 92)
-            .background(Color.gray.opacity(0.12))
+            .frame(width: 84)
+            .background(Color.gray.opacity(0.08))
 
-            List(store.meals.filter { $0.category == currentCategory }) { meal in
-                HStack(spacing: 12) {
-                    Button { detailRounds = store.mealRoundsCache[meal.code]; detailMeal = meal } label: {
-                    HStack(spacing: 12) {
-                    if let url = URL(string: meal.image), meal.image.hasPrefix("http") {
-                        AsyncImage(url: url) { img in
-                            img.resizable().scaledToFill()
-                        } placeholder: {
-                            Color.gray.opacity(0.15)
-                        }
-                        .frame(width: 56, height: 56)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
-                    VStack(alignment: .leading) {
-                        Text(meal.name).foregroundStyle(.primary)
-                        if let p = meal.price {
-                            Text(formatPrice(p)).font(.subheadline).foregroundStyle(.orange)
-                        }
-                        if store.mealSpecCache[meal.code] == true {
-                            Text("选规格").font(.caption).foregroundStyle(.secondary)
-                        } else if store.checkingSpecCodes.contains(meal.code) {
-                            Text("检查规格…").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    }
-                    }
-                    Spacer()
-                    HStack(spacing: 10) {
-                        if store.plainQuantity(meal) > 0 {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                store.setPlainQuantity(meal, max(0, store.plainQuantity(meal) - 1))
-                            } label: {
-                                Image(systemName: "minus.circle").font(.title3)
-                                    .frame(width: 22, height: 22)
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    Text(currentCategory)
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(store.meals.filter { $0.category == currentCategory }) { meal in
+                        HStack(alignment: .top, spacing: 12) {
+                            ProductImageView(image: meal.image, size: 108)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(meal.name)
+                                    .font(.headline).foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                if !meal.tags.isEmpty {
+                                    HStack(spacing: 6) {
+                                        ForEach(meal.tags, id: \.self) { tag in
+                                            Text(tag)
+                                                .font(.caption2)
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.5)))
+                                        }
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                HStack(alignment: .bottom, spacing: 6) {
+                                    if let price = meal.price {
+                                        Text(formatPrice(price))
+                                            .font(.title3).fontWeight(.bold).foregroundStyle(.primary)
+                                    }
+                                    if let original = meal.originalPrice {
+                                        Text(formatPrice(original))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                            .strikethrough()
+                                    }
+                                    Spacer()
+                                    if store.plainQuantity(meal) > 0 {
+                                        HStack(spacing: 10) {
+                                            Button {
+                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                store.setPlainQuantity(meal, max(0, store.plainQuantity(meal) - 1))
+                                            } label: {
+                                                Image(systemName: "minus.circle").font(.title3)
+                                                    .frame(width: 22, height: 22)
+                                            }
+                                            .buttonStyle(PressScaleButtonStyle())
+                                            Text("\(store.plainQuantity(meal))")
+                                                .frame(minWidth: 18, minHeight: 22)
+                                                .contentTransition(.numericText())
+                                                .animation(.spring(response: 0.25, dampingFraction: 0.5), value: store.plainQuantity(meal))
+                                            Button { tapPlus(meal) } label: {
+                                                Image(systemName: "plus.circle.fill").font(.title3).foregroundStyle(.orange)
+                                                    .frame(width: 22, height: 22)
+                                            }
+                                            .buttonStyle(PressScaleButtonStyle())
+                                        }
+                                        .fixedSize()
+                                    } else {
+                                        Button { tapPlus(meal) } label: {
+                                            if store.checkingSpecCodes.contains(meal.code) {
+                                                ProgressView()
+                                                    .frame(width: 56, height: 30)
+                                            } else {
+                                                Text(store.mealSpecCache[meal.code] == false ? "加入" : "选规格")
+                                                    .font(.subheadline).fontWeight(.medium)
+                                                    .foregroundStyle(.black)
+                                                    .padding(.horizontal, 14).padding(.vertical, 6)
+                                            }
+                                        }
+                                        .background(Color.yellow)
+                                        .clipShape(Capsule())
+                                        .buttonStyle(PressScaleButtonStyle())
+                                        .disabled(store.checkingSpecCodes.contains(meal.code))
+                                    }
+                                }
                             }
-                            .buttonStyle(PressScaleButtonStyle())
-                            Text("\(store.plainQuantity(meal))")
-                                .frame(minWidth: 18, minHeight: 22)
-                                .contentTransition(.numericText())
-                                .animation(.spring(response: 0.25, dampingFraction: 0.5), value: store.plainQuantity(meal))
-                        } else {
-                            Color.clear.frame(width: 22, height: 22)
-                            Color.clear.frame(width: 18, height: 22)
+                            .frame(minHeight: 108)
                         }
-                        Button { tapPlus(meal) } label: {
-                            if store.checkingSpecCodes.contains(meal.code) {
-                                ProgressView().frame(width: 22, height: 22)
-                            } else {
-                                Image(systemName: "plus.circle.fill").font(.title3).foregroundStyle(.orange)
-                                    .frame(width: 22, height: 22)
-                            }
+                        .padding(12)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            detailRounds = store.mealRoundsCache[meal.code]
+                            detailMeal = meal
                         }
-                        .buttonStyle(PressScaleButtonStyle())
-                        .disabled(store.checkingSpecCodes.contains(meal.code))
                     }
-                    .fixedSize()
                 }
+                .padding(12)
             }
-            .listStyle(.plain)
+            .background(Color.gray.opacity(0.06))
         }
         }
         .navigationTitle("菜单")
