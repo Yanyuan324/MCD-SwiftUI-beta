@@ -132,6 +132,8 @@ final class AppStore: ObservableObject {
     @Published var isDelivery = false
     @Published var creatingOrder = false
     @Published var payReturnRefreshToken = 0
+    @Published var autoClaimText: String?
+    var didAutoClaim = false
     var awaitingPayReturn = false
     var lastOrderedFingerprint: String?
     @Published var addresses: [DeliveryAddress] = []
@@ -746,6 +748,31 @@ final class AppStore: ObservableObject {
         return findArrays(o).max(by: { $0.count < $1.count }) ?? []
     }
 
+    func autoClaimCouponsIfEnabled() {
+        guard !didAutoClaim else { return }
+        let enabled = UserDefaults.standard.object(forKey: "autoClaimCoupons") as? Bool ?? true
+        guard enabled, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        didAutoClaim = true
+        Task {
+            guard let r = try? await client.callTool(token: token, name: "auto-bind-coupons", arguments: [:]) else { return }
+            if case .bool(false) = r.dict["success"] ?? .null { return }
+            let d = r.dict["data"] ?? r
+            let countText = Self.findField(d, keys: ["bindCount", "successCount", "couponCount", "count", "total"])
+            let count = Int(countText) ?? 0
+            if count > 0 {
+                autoClaimText = "自动领券：领到 \(count) 张优惠券"
+                return
+            }
+            let names = findArrays(d).flatMap { $0 }.map {
+                $0.str(["couponName", "name", "title"])
+            }.filter { !$0.isEmpty }
+            let unique = Array(NSOrderedSet(array: names)) as? [String] ?? []
+            if !unique.isEmpty {
+                autoClaimText = "自动领券：领到 \(unique.count) 张优惠券（\(unique.prefix(3).joined(separator: "、"))）"
+            }
+        }
+    }
+
     func loadPoints() {
         run {
             self.account = try await self.client.callTool(token: self.token, name: "query-my-account", arguments: [:])
@@ -862,6 +889,16 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.refreshAfterPayReturnIfNeeded() }
+        }
+        .onAppear { store.autoClaimCouponsIfEnabled() }
+        .onChange(of: store.token) { _, _ in store.autoClaimCouponsIfEnabled() }
+        .alert("领券提示", isPresented: Binding(
+            get: { store.autoClaimText != nil },
+            set: { if !$0 { store.autoClaimText = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(store.autoClaimText ?? "")
         }
         .fullScreenCover(isPresented: Binding(
             get: { store.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
@@ -2489,6 +2526,7 @@ struct SettingsView: View {
     @State private var validatingToken = false
     @State private var tokenHint: String?
     @AppStorage("hideMascot") private var hideMascot = false
+    @AppStorage("autoClaimCoupons") private var autoClaimCoupons = true
     @State private var qqHint: String?
     @AppStorage("defaultSigner") private var defaultSigner = ""
     @State private var pendingIPA: String?
@@ -2650,6 +2688,9 @@ struct SettingsView: View {
                 }
                 Section("显示") {
                     Toggle("关闭看板娘显示", isOn: $hideMascot)
+                }
+                Section("领券") {
+                    Toggle("打开 App 自动领券", isOn: $autoClaimCoupons)
                 }
                 Section("版本") {
                     Text("当前版本 \(currentVersion)")
