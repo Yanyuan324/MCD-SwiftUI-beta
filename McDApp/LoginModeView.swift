@@ -10,7 +10,6 @@ enum LoginMode {
     static let menuKey = "loginModeCloudMenu"
     static let couponsKey = "loginModeCloudCoupons"
     static let badgesKey = "loginModeCloudBadges"
-    static let favoritesKey = "loginModeCloudFavorites"
     static let walletKey = "loginModeCloudWallet"
 
     static func enabled(_ key: String) -> Bool {
@@ -27,7 +26,6 @@ struct LoginModeView: View {
     @AppStorage(LoginMode.menuKey) private var cloudMenu = false
     @AppStorage(LoginMode.couponsKey) private var cloudCoupons = false
     @AppStorage(LoginMode.badgesKey) private var cloudBadges = false
-    @AppStorage(LoginMode.favoritesKey) private var cloudFavorites = false
     @AppStorage(LoginMode.walletKey) private var cloudWallet = false
     @State private var refreshing = false
 
@@ -59,8 +57,6 @@ struct LoginModeView: View {
                     .onChange(of: cloudCoupons) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("徽章", isOn: $cloudBadges)
                     .onChange(of: cloudBadges) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
-                Toggle("收藏餐厅", isOn: $cloudFavorites)
-                    .onChange(of: cloudFavorites) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
                 Toggle("麦钱包余额", isOn: $cloudWallet)
                     .onChange(of: cloudWallet) { _, on in if on { Task { await refreshCloudData() } } else { clearCloud() } }
             } header: {
@@ -89,9 +85,6 @@ struct LoginModeView: View {
                     }
                     if cloudCoupons {
                         LabeledContent("优惠券", value: "\(wallet.cloudCoupons.count) 张")
-                    }
-                    if cloudFavorites {
-                        LabeledContent("收藏餐厅", value: "\(wallet.cloudFavorites.count) 家")
                     }
                     if cloudBadges, let badges = wallet.cloudBadges {
                         LabeledContent("徽章", value: "已点亮 \(badges.activatedCount)/\(badges.totalCount)")
@@ -149,7 +142,6 @@ struct LoginModeView: View {
         if cloudAddresses { await wallet.loadCloudAddresses(force: force) }
         if cloudCoupons { await wallet.loadCloudCoupons(force: force) }
         if cloudBadges { await wallet.loadCloudBadges(force: force) }
-        if cloudFavorites { await wallet.loadCloudFavorites(latitude: nil, longitude: nil, force: force) }
     }
 
     /// 关掉任一开关立刻清掉已读的云端数据并按原路径刷新，不留旧显示。
@@ -158,6 +150,5 @@ struct LoginModeView: View {
         store.loadOrders()
         Task { await store.loadAddresses() }
         store.loadMenu()
-        store.stores = store.stores.map { var s = $0; s.isFavorite = false; return s }
     }
 }
