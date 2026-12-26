@@ -613,15 +613,70 @@ struct MyCouponsView: View {
         loading = true
         Task {
             defer { loading = false }
+            var loaded: [MyCoupon] = []
             do {
                 let r = try await store.client.callTool(token: store.token, name: "query-my-coupons", arguments: [:])
-                coupons = parse(r)
-                store.prefetchExactMealImages(coupons.filter { $0.image.isEmpty }.flatMap { coupon in
-                    coupon.productCodes.map { (code: $0, name: coupon.productNames.first ?? "") }
-                })
+                loaded = parse(r)
             } catch {
                 errorText = error.localizedDescription
             }
+            // 登录模式开着时用官方账号优惠券补图、补到期时间，
+            // MCP 没有的券也显示；绑券仍优先用 MCP 的 couponId/couponCode。
+            if LoginMode.enabled(LoginMode.couponsKey) {
+                let wallet = McdNativeWalletBridge.shared
+                await wallet.loadConfiguration()
+                if wallet.configured {
+                    await wallet.loadCloudCoupons()
+                    var matchedIndices = Set<Int>()
+                    for cloud in wallet.cloudCoupons {
+                        if let index = loaded.indices.first(where: { i in
+                            !matchedIndices.contains(i) && (
+                                (!loaded[i].couponId.isEmpty && loaded[i].couponId == cloud.id)
+                                || loaded[i].id == cloud.id
+                                || (!loaded[i].couponCode.isEmpty && loaded[i].couponCode == cloud.code))
+                        }) {
+                            matchedIndices.insert(index)
+                            if loaded[index].image.isEmpty || loaded[index].desc.isEmpty || loaded[index].expireTime.isEmpty {
+                                loaded[index] = MyCoupon(
+                                    id: loaded[index].id, name: loaded[index].name,
+                                    desc: loaded[index].desc.isEmpty ? cloud.discountDesc : loaded[index].desc,
+                                    usableTime: loaded[index].usableTime,
+                                    expireTime: loaded[index].expireTime.isEmpty ? cloud.tradeEndDateTime : loaded[index].expireTime,
+                                    image: loaded[index].image.isEmpty ? cloud.imageURL : loaded[index].image,
+                                    statusText: loaded[index].statusText,
+                                    productCodes: loaded[index].productCodes,
+                                    productNames: loaded[index].productNames,
+                                    isAvailable: loaded[index].isAvailable,
+                                    unavailableReason: loaded[index].unavailableReason,
+                                    canUseInStore: loaded[index].canUseInStore,
+                                    canUseDelivery: loaded[index].canUseDelivery,
+                                    couponId: loaded[index].couponId,
+                                    couponCode: loaded[index].couponCode,
+                                    isOrderCoupon: loaded[index].isOrderCoupon)
+                            }
+                        } else if !cloud.title.isEmpty {
+                            loaded.append(MyCoupon(
+                                id: "cloud-\(cloud.id)", name: cloud.title,
+                                desc: cloud.discountDesc,
+                                usableTime: cloud.datetimeText,
+                                expireTime: cloud.tradeEndDateTime,
+                                image: cloud.imageURL,
+                                statusText: "",
+                                isAvailable: cloud.enable != 0,
+                                unavailableReason: cloud.enable == 0 ? "当前不可用" : "",
+                                canUseInStore: cloud.orderTypes.contains(1) || cloud.orderTypes.isEmpty,
+                                canUseDelivery: cloud.orderTypes.contains(2),
+                                couponId: cloud.id,
+                                couponCode: cloud.code))
+                        }
+                    }
+                    if !loaded.isEmpty { errorText = nil }
+                }
+            }
+            coupons = loaded
+            store.prefetchExactMealImages(coupons.filter { $0.image.isEmpty }.flatMap { coupon in
+                coupon.productCodes.map { (code: $0, name: coupon.productNames.first ?? "") }
+            })
         }
     }
 
