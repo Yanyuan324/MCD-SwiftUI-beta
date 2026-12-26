@@ -416,6 +416,15 @@ final class AppStore: ObservableObject {
     var mealRoundsCache: [String: [JSONValue]] = [:]
     var mealDescriptionCache: [String: String] = [:]
     var mealDetailImageCache: [String: String] = [:]
+    // 预览图补图：参考餐厅图库 + exact 子项图缓存，版本号变化让各页重绘借到的图
+    @Published var mealImageCacheVersion = 0
+    var referenceImageTask: Task<Void, Never>?
+    var exactImagePrefetchTask: Task<Void, Never>?
+    var exactImagePrefetchQueue: [(code: String, name: String)] = []
+    var exactImagePrefetchQueuedCodes: Set<String> = []
+    // 2026-12-26 MCP 实测抽查 39 家餐厅晚餐菜单：武汉宝利金 130 个餐品最齐（15 分类含麦咖啡），
+    // 南京新百 125、武汉江汉路大汉口 124 作备选；参考店拉不到/太少时依次换备选
+    static let referenceImageStoreCodes = ["1960073", "1990346", "1960138"]
     var mealModificationCache: [String: JSONValue] = [:]
     var pickupStore: Store?
     @Published var currentLocation: CLLocation?
@@ -763,6 +772,12 @@ final class AppStore: ObservableObject {
         }
         mealRoundsCache[meal.code] = rounds
         mealSpecCache[meal.code] = !rounds.isEmpty || mealModificationCache[meal.code] != nil
+        // 规格子项本身不带图，但子项编码查详情能拿到 exact 预览图，后台逐个补进缓存
+        let choiceItems = rounds.flatMap { MealDetailView.choices($0) }.map {
+            (code: $0.str(["code", "productCode", "mealCode", "itemCode"]),
+             name: $0.str(["name", "productName", "mealName", "title"]))
+        }
+        prefetchExactMealImages(choiceItems)
         return rounds
     }
     func addSpecItem(meal: Meal, quantity: Int, roundList: JSONValue?, modification: JSONValue? = nil, specText: String, extraPrice: Double) {
@@ -932,6 +947,9 @@ final class AppStore: ObservableObject {
                 guard storeCouponsKey == key else { return }
                 storeCoupons = Self.parseStoreCoupons(r)
                 storeCouponsLoadedKey = key
+                prefetchExactMealImages(storeCoupons.flatMap { coupon in
+                    coupon.productCodes.map { (code: $0, name: coupon.productNames.first ?? "") }
+                })
             } catch {
                 // 浮窗提醒而已，查不到就不显示
             }
@@ -1431,6 +1449,10 @@ final class AppStore: ObservableObject {
         }
         UserDefaults.standard.set(imgCache, forKey: "mealImageCache")
         UserDefaults.standard.set(nameImgCache, forKey: "mealImageNameCache")
+        // 当前餐厅菜单没图的餐品，先借本地 exact 缓存/参考餐厅图库
+        fillMissingMealImages()
+        refreshReferenceMealImagesIfNeeded(force: meals.contains { $0.image.isEmpty })
+        prefetchExactMealImages(meals.filter { $0.image.isEmpty }.map { (code: $0.code, name: $0.name) })
         var catImgs: [String: String] = [:]
         let data = r.dict["data"] ?? r
         for cat in data.dict["categories"]?.list ?? [] {
@@ -1475,6 +1497,209 @@ final class AppStore: ObservableObject {
             loadStoreCoupons(force: true)
             await applyPendingCouponIfNeeded()
         }
+    }
+
+
+    // MARK: - 预览图补图（参考餐厅图库 + exact 子项图）
+
+    func fillMissingMealImages() {
+        var changed = false
+        let filled = meals.map { meal -> Meal in
+            guard meal.image.isEmpty else { return meal }
+            let img = exactMealImage(code: meal.code, name: meal.name)
+            guard !img.isEmpty else { return meal }
+            changed = true
+            return Meal(id: meal.id, code: meal.code, name: meal.name, price: meal.price,
+                        image: img, category: meal.category, tags: meal.tags,
+                        originalPrice: meal.originalPrice)
+        }
+        guard changed else { return }
+        meals = filled
+        var catImgs = categoryImages
+        for meal in meals where catImgs[meal.category] == nil && !meal.image.isEmpty {
+            catImgs[meal.category] = normalizeImageURL(meal.image)
+        }
+        categoryImages = catImgs
+        mealImageCacheVersion += 1
+    }
+
+    // 参考餐厅图库：拉商品最齐全餐厅的当前菜单 + 明天早餐/午餐/下午茶/夜市/宵夜菜单，
+    // 攒 code/name -> 预览图存本地，3 天刷新一次；当前餐厅匹配不到的图去他那找
+    func refreshReferenceMealImagesIfNeeded(force: Bool = false) {
+        guard referenceImageTask == nil,
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let defaults = UserDefaults.standard
+        let count = (defaults.dictionary(forKey: "referenceMealImageCodeCacheV1") as? [String: String])?.count ?? 0
+        let updatedAt = defaults.double(forKey: "referenceMealImageUpdatedAtV1")
+        let stale = Date().timeIntervalSince1970 - updatedAt > 3 * 24 * 3600
+        guard force || stale || count < 150 else { return }
+        // 拉失败也别每次刷菜单都重试，至少隔 6 小时
+        let lastAttempt = defaults.double(forKey: "referenceMealImageAttemptAtV1")
+        guard Date().timeIntervalSince1970 - lastAttempt > 6 * 3600 else { return }
+        defaults.set(Date().timeIntervalSince1970, forKey: "referenceMealImageAttemptAtV1")
+        referenceImageTask = Task { [weak self] in
+            guard let self else { return }
+            await self.fetchReferenceMealImages()
+            self.referenceImageTask = nil
+        }
+    }
+
+    func fetchReferenceMealImages() async {
+        while busy || creatingOrder {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        let cal = Calendar.current
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: Date())) ?? Date()
+        let periodTimes: [(hour: Int, minute: Int)] = [(8, 0), (12, 0), (15, 30), (19, 0), (23, 0)]
+        var best: (storeCode: String, byCode: [String: String], byName: [String: String])?
+        for storeCode in Self.referenceImageStoreCodes {
+            var byCode: [String: String] = [:]
+            var byName: [String: String] = [:]
+            var reservations: [Date?] = [nil]
+            for time in periodTimes {
+                reservations.append(cal.date(bySettingHour: time.hour, minute: time.minute,
+                                             second: 0, of: tomorrow))
+            }
+            for reservation in reservations {
+                var args: [String: JSONValue] = [
+                    "storeCode": .string(storeCode),
+                    "orderType": .number(1),
+                    "beType": .number(1)
+                ]
+                if let reservation {
+                    args["reservationDate"] = .string(Self.reservationArgumentText(reservation))
+                }
+                guard let r = try? await client.callTool(token: token, name: "query-meals",
+                                                         arguments: args) else { continue }
+                let detailMap = (r.dict["data"] ?? r).dict["meals"]?.dict ?? [:]
+                for (code, detail) in detailMap {
+                    var img = normalizeImageURL(detail.str(["image", "imageUrl", "imageURL",
+                                                            "productImage", "pic", "picUrl",
+                                                            "img", "imgUrl", "photo", "thumbnail",
+                                                            "icon", "cover"]))
+                    if img.isEmpty { img = findImageURL(detail) }
+                    guard !img.isEmpty else { continue }
+                    if byCode[code] == nil { byCode[code] = img }
+                    let name = detail.str(["name", "productName", "mealName", "title"])
+                    if !name.isEmpty && byName[name] == nil { byName[name] = img }
+                    let innerCode = detail.str(["code", "productCode", "mealCode", "itemCode"])
+                    if !innerCode.isEmpty && byCode[innerCode] == nil { byCode[innerCode] = img }
+                }
+            }
+            if best == nil || byCode.count > (best?.byCode.count ?? 0) {
+                best = (storeCode, byCode, byName)
+            }
+            // 实测最齐的店多时段能攒 190+，够了就不再换备选店
+            if byCode.count >= 150 { break }
+        }
+        guard let best, best.byCode.count >= 80 else { return }
+        let defaults = UserDefaults.standard
+        let existing = (defaults.dictionary(forKey: "referenceMealImageCodeCacheV1") as? [String: String])?.count ?? 0
+        guard best.byCode.count >= existing else { return }
+        defaults.set(best.byCode, forKey: "referenceMealImageCodeCacheV1")
+        defaults.set(best.byName, forKey: "referenceMealImageNameCacheV1")
+        defaults.set(best.storeCode, forKey: "referenceMealImageStoreCodeV1")
+        defaults.set(Date().timeIntervalSince1970, forKey: "referenceMealImageUpdatedAtV1")
+        mealImageCacheVersion += 1
+        fillMissingMealImages()
+    }
+
+    // exact 补图：编码查餐品详情拿 exact 预览图（规格子项/券对应餐品/订单餐品都适用），
+    // 逐个串行后台拉、存本地缓存，下次直接用；当前餐厅查不到再去参考餐厅查
+    func prefetchExactMealImages(_ items: [(code: String, name: String)]) {
+        guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let missCache = UserDefaults.standard.dictionary(forKey: "exactMealImageMissCacheV1") as? [String: Double] ?? [:]
+        for item in items.prefix(120) {
+            if exactImagePrefetchQueue.count >= 160 { break }
+            let code = item.code.trimmingCharacters(in: .whitespaces)
+            if let missedAt = missCache[code],
+               Date().timeIntervalSince1970 - missedAt < 7 * 24 * 3600 { continue }
+            guard !code.isEmpty,
+                  !item.name.contains("香芋派"), !item.name.contains("菠萝派"),
+                  !(item.name.contains("红豆") && item.name.contains("派")),
+                  exactMealImage(code: code, name: item.name).isEmpty,
+                  !exactImagePrefetchQueuedCodes.contains(code) else { continue }
+            exactImagePrefetchQueuedCodes.insert(code)
+            exactImagePrefetchQueue.append((code: code, name: item.name))
+        }
+        guard exactImagePrefetchTask == nil, !exactImagePrefetchQueue.isEmpty else { return }
+        exactImagePrefetchTask = Task { [weak self] in
+            guard let self else { return }
+            while !self.exactImagePrefetchQueue.isEmpty {
+                let item = self.exactImagePrefetchQueue.removeFirst()
+                await self.fetchExactMealImage(code: item.code, name: item.name)
+                self.exactImagePrefetchQueuedCodes.remove(item.code)
+            }
+            self.exactImagePrefetchTask = nil
+        }
+    }
+
+    func fetchExactMealImage(code: String, name: String) async {
+        while busy || creatingOrder {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        var storeCodes: [String] = []
+        if let current = selectedStore?.storeCode, !current.isEmpty { storeCodes.append(current) }
+        for reference in Self.referenceImageStoreCodes where !storeCodes.contains(reference) {
+            storeCodes.append(reference)
+        }
+        for storeCode in storeCodes {
+            let args: [String: JSONValue] = [
+                "storeCode": .string(storeCode),
+                "orderType": .number(1),
+                "beType": .number(1),
+                "code": .string(code)
+            ]
+            guard let r = try? await client.callTool(token: token, name: "query-meal-detail",
+                                                     arguments: args) else { continue }
+            let data = r.dict["data"] ?? r
+            var img = ""
+            var detailName = ""
+            for obj in [data, data.dict["meal"] ?? .null, data.dict["product"] ?? .null,
+                        data.dict["detail"] ?? .null] {
+                if img.isEmpty {
+                    img = normalizeImageURL(obj.str(["image", "imageUrl", "mainImage",
+                                                     "mainImageUrl", "productImage",
+                                                     "cover", "coverUrl"]))
+                }
+                if detailName.isEmpty {
+                    detailName = obj.str(["name", "productName", "mealName", "title"])
+                }
+            }
+            guard !img.isEmpty else { continue }
+            let defaults = UserDefaults.standard
+            var byCode = defaults.dictionary(forKey: "mealImageCache") as? [String: String] ?? [:]
+            var byName = defaults.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
+            byCode[code] = img
+            let saveName = detailName.isEmpty ? name : detailName
+            if !saveName.isEmpty { byName[saveName] = img }
+            if !name.isEmpty && byName[name] == nil { byName[name] = img }
+            defaults.set(byCode, forKey: "mealImageCache")
+            defaults.set(byName, forKey: "mealImageNameCache")
+            mealImageCacheVersion += 1
+            fillMissingMealImages()
+            return
+        }
+        // 几个餐厅都查不到就记下来，7 天内不再重复查这个编码
+        var missCache = UserDefaults.standard.dictionary(forKey: "exactMealImageMissCacheV1") as? [String: Double] ?? [:]
+        missCache[code] = Date().timeIntervalSince1970
+        UserDefaults.standard.set(missCache, forKey: "exactMealImageMissCacheV1")
+    }
+
+    // 优惠券预览图：先按对应餐品编码/全名 exact 找（含参考餐厅图库），再按券名匹配菜单
+    func couponPreviewImage(productCodes: [String] = [], productNames: [String] = [],
+                            name: String, desc: String = "") -> String {
+        for code in productCodes {
+            let img = exactMealImage(code: code)
+            if !img.isEmpty { return img }
+        }
+        for productName in productNames {
+            let img = exactMealImage(name: productName)
+            if !img.isEmpty { return img }
+        }
+        let byProductName = productNames.joined(separator: "、")
+        let img = menuImage(forCoupon: byProductName.isEmpty ? name : byProductName, desc: desc)
+        return img.isEmpty ? menuImage(forCoupon: name, desc: desc) : img
     }
 
     func couponClean(_ raw: String) -> String {
@@ -2032,6 +2257,10 @@ final class AppStore: ObservableObject {
         for (n, img) in nameCache where !img.isEmpty && !candidates.contains(where: { $0.0 == n }) {
             candidates.append((n, img))
         }
+        for (n, img) in referenceMealImageCache().byName
+        where !img.isEmpty && !candidates.contains(where: { $0.0 == n }) {
+            candidates.append((n, img))
+        }
         guard !candidates.isEmpty else { return "" }
         func clean(_ raw: String) -> String {
             var core = raw
@@ -2128,6 +2357,10 @@ final class AppStore: ObservableObject {
         run {
             let fresh = try await self.fetchRecentOrders()
             self.orders = self.mergeOrderHistory(fresh)
+            let missing = self.orders.flatMap { parseOrder($0).products }
+                .filter { $0.image.isEmpty && !$0.code.isEmpty }
+                .map { (code: $0.code, name: $0.name) }
+            self.prefetchExactMealImages(missing)
         }
     }
 
@@ -2879,8 +3112,10 @@ struct StoreCouponFloatingView: View {
         if let meal = store.mealForCoupon(coupon.asMyCoupon), !meal.image.isEmpty {
             return meal.image
         }
-        return store.menuImage(forCoupon: coupon.title,
-                               desc: coupon.productNames.joined(separator: "、"))
+        return store.couponPreviewImage(productCodes: coupon.productCodes,
+                                        productNames: coupon.productNames,
+                                        name: coupon.title,
+                                        desc: coupon.productNames.joined(separator: "、"))
     }
 
     @ViewBuilder
@@ -3597,7 +3832,8 @@ enum ModificationSupport {
                 if !img.isEmpty { return img }
             }
         }
-        return ""
+        // 特制小料接口不带图；只在全名 exact 对应到餐品时才借图，不乱配
+        return exactMealImage(name: valueName(v))
     }
     static func price(_ v: JSONValue) -> Double {
         let n = v.field(["diffPrice", "addPrice", "extraPrice", "price"])?.number ?? 0
@@ -3945,12 +4181,17 @@ struct MealDetailView: View {
         let code = choice.str(["code", "productCode", "mealCode", "itemCode"])
         let cached = cachedMealImage(code: code)
         if !cached.isEmpty { return cached }
+        let reference = referenceMealImage(code: code)
+        if !reference.isEmpty { return reference }
         if let meal = store.meals.first(where: { $0.code == code }), !meal.image.isEmpty {
             return normalizeImageURL(meal.image)
         }
         let name = choice.str(["name", "productName", "mealName", "title"])
         if !name.isEmpty {
-            let nameCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
+            var nameCache = UserDefaults.standard.dictionary(forKey: "mealImageNameCache") as? [String: String] ?? [:]
+            for (n, img) in referenceMealImageCache().byName where nameCache[n] == nil {
+                nameCache[n] = img
+            }
             if let img = nameCache[name], !img.isEmpty { return img }
             if let meal = store.meals.first(where: { $0.name == name && !$0.image.isEmpty }) {
                 return normalizeImageURL(meal.image)
