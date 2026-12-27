@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreLocation
+import McdPayKit
 
 struct DeliveryAddress: Identifiable, Codable {
     let id: String
@@ -192,6 +193,8 @@ struct DeliveryAddressView: View {
 
 struct AddressManageView: View {
     @EnvironmentObject var store: AppStore
+    @ObservedObject var wallet = McdNativeWalletBridge.shared
+    @AppStorage(LoginMode.addressesKey) private var cloudAddressSwitch = false
     @State private var loading = true
     @State private var showForm = false
     @State private var editing: DeliveryAddress? = nil
@@ -203,52 +206,168 @@ struct AddressManageView: View {
     @State private var addressDetail = ""
     @State private var saving = false
     @State private var showHidden = false
+    // 登录模式真修改/真删除
+    @State private var editingCloud: McdCloudAddress? = nil
+    @State private var cloudName = ""
+    @State private var cloudGender = 1
+    @State private var cloudDetail = ""
+    @State private var cloudTags = ""
+    @State private var cloudSaving = false
+    @State private var deletingCloud: McdCloudAddress? = nil
+    @State private var cloudError: String? = nil
+    @State private var deleteError: String? = nil
 
     var hidden: [DeliveryAddress] {
         store.allAddresses.filter { store.hiddenAddressIDs.contains($0.id) }
     }
 
+    /// 登录模式地址开关开且官方账号已登录时，地址管理走云端真修改/真删除；
+    /// 否则保持 MCP 本地隐藏那套不变。
+    var cloudMode: Bool { cloudAddressSwitch && wallet.configured }
+
+    func maskedPhone(_ raw: String) -> String {
+        guard raw.count >= 7 else { return raw }
+        return raw.prefix(3) + "****" + raw.suffix(4)
+    }
+
+    func cloudRow(_ addr: McdCloudAddress) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(addr.displayText.isEmpty
+                     ? [addr.cityName, addr.address, addr.detail].filter { !$0.isEmpty }.joined()
+                     : addr.displayText)
+                if addr.isDefault {
+                    Text("默认")
+                        .font(.caption2)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Design.brandYellow)
+                        .foregroundStyle(.black)
+                        .clipShape(Capsule())
+                }
+            }
+            let sub = [addr.name, maskedPhone(addr.phone),
+                       addr.tags.isEmpty ? "" : addr.tags]
+                .filter { !$0.isEmpty }.joined(separator: " ")
+            if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+
     var body: some View {
         List {
-            Section {
-                Text("隐藏只在本 App 生效，官方账号里还在；修改会新增一个新地址并隐藏旧地址，下单用新地址。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if loading {
-                HStack { ProgressView(); Text("加载地址…") }
-            } else if store.addresses.isEmpty {
-                Section { Text("还没有配送地址").foregroundStyle(.secondary) }
-            } else {
-                Section("我的地址") {
-                    ForEach(store.addresses) { addr in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(addr.fullAddress)
-                            let sub = [addr.contactName, addr.phone].filter { !$0.isEmpty }.joined(separator: " ")
-                            if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
-                        }
-                        .swipeActions {
-                            Button("隐藏") { store.hideAddress(addr.id) }.tint(.gray)
-                            Button("修改") {
-                                editing = addr
-                                contactName = addr.contactName
-                                phone = addr.phone
-                                address = addr.fullAddress
-                                showForm = true
-                            }.tint(.orange)
+            if cloudMode {
+                Section {
+                    Text("登录模式：这里显示官方账号的地址，修改和删除会直接同步到官方账号。新增地址仍走 MCP。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if loading {
+                    HStack { ProgressView(); Text("加载地址…") }
+                } else if wallet.cloudAddresses.isEmpty {
+                    Section { Text("官方账号里还没有配送地址").foregroundStyle(.secondary) }
+                } else {
+                    Section("我的地址（官方账号）") {
+                        ForEach(wallet.cloudAddresses) { addr in
+                            cloudRow(addr)
+                                .swipeActions {
+                                    Button("删除", role: .destructive) {
+                                        deletingCloud = addr
+                                    }
+                                    Button("修改") {
+                                        editingCloud = addr
+                                        cloudName = addr.name
+                                        cloudGender = addr.gender == 2 ? 2 : 1
+                                        cloudDetail = addr.detail
+                                        cloudTags = addr.tags
+                                        cloudError = nil
+                                    }.tint(.orange)
+                                }
                         }
                     }
                 }
-            }
-            if !hidden.isEmpty {
-                Section {
-                    DisclosureGroup("已隐藏（\(hidden.count)）", isExpanded: $showHidden) {
-                        Text("这些地址只在本 App 隐藏，官方账号里还在。")
+                if let target = editingCloud {
+                    Section("修改地址") {
+                        Text([target.cityName, target.address].filter { !$0.isEmpty }.joined())
                             .font(.caption).foregroundStyle(.secondary)
-                        ForEach(hidden) { addr in
-                            HStack {
-                                Text(addr.fullAddress).foregroundStyle(.secondary)
-                                Spacer()
-                                Button("恢复") { store.restoreAddress(addr.id) }
+                        TextField("联系人姓名", text: $cloudName)
+                        Picker("称呼", selection: $cloudGender) {
+                            Text("先生").tag(1)
+                            Text("女士").tag(2)
+                        }
+                        TextField("门牌号，如：2单元508", text: $cloudDetail)
+                        TextField("标签，如：家/公司（可空）", text: $cloudTags)
+                        HStack {
+                            Text("手机号").foregroundStyle(.secondary)
+                            Spacer()
+                            Text(maskedPhone(target.phone)).foregroundStyle(.secondary)
+                        }
+                        Text("手机号不能在这里改，要改去官方 App。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let cloudError {
+                            Text(cloudError).font(.caption).foregroundStyle(.red)
+                        }
+                        Button(cloudSaving ? "保存中…" : "保存修改") {
+                            cloudSaving = true
+                            Task {
+                                defer { cloudSaving = false }
+                                if let error = await wallet.updateCloudAddress(
+                                    original: target, fullName: cloudName,
+                                    gender: cloudGender, detail: cloudDetail,
+                                    tags: cloudTags) {
+                                    cloudError = error
+                                } else {
+                                    editingCloud = nil
+                                    cloudError = nil
+                                    await store.loadAddresses()
+                                }
+                            }
+                        }
+                        .disabled(cloudSaving || cloudName.isEmpty || cloudDetail.isEmpty)
+                        Button("取消修改", role: .cancel) {
+                            editingCloud = nil
+                            cloudError = nil
+                        }
+                    }
+                }
+            } else {
+                Section {
+                    Text("隐藏只在本 App 生效，官方账号里还在；修改会新增一个新地址并隐藏旧地址，下单用新地址。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if loading {
+                    HStack { ProgressView(); Text("加载地址…") }
+                } else if store.addresses.isEmpty {
+                    Section { Text("还没有配送地址").foregroundStyle(.secondary) }
+                } else {
+                    Section("我的地址") {
+                        ForEach(store.addresses) { addr in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(addr.fullAddress)
+                                let sub = [addr.contactName, addr.phone].filter { !$0.isEmpty }.joined(separator: " ")
+                                if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary) }
+                            }
+                            .swipeActions {
+                                Button("隐藏") { store.hideAddress(addr.id) }.tint(.gray)
+                                Button("修改") {
+                                    editing = addr
+                                    contactName = addr.contactName
+                                    phone = addr.phone
+                                    address = addr.fullAddress
+                                    showForm = true
+                                }.tint(.orange)
+                            }
+                        }
+                    }
+                }
+                if !hidden.isEmpty {
+                    Section {
+                        DisclosureGroup("已隐藏（\(hidden.count)）", isExpanded: $showHidden) {
+                            Text("这些地址只在本 App 隐藏，官方账号里还在。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            ForEach(hidden) { addr in
+                                HStack {
+                                    Text(addr.fullAddress).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("恢复") { store.restoreAddress(addr.id) }
+                                }
                             }
                         }
                     }
@@ -294,7 +413,58 @@ struct AddressManageView: View {
         }
         .navigationTitle("地址管理")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { Button("刷新") { Task { await store.loadAddresses() } } }
-        .task { await store.loadAddresses(); loading = false }
+        .toolbar {
+            Button("刷新") {
+                Task {
+                    if cloudMode { await wallet.loadCloudAddresses(force: true) }
+                    await store.loadAddresses()
+                }
+            }
+        }
+        .confirmationDialog(
+            "删除这个地址？",
+            isPresented: Binding(
+                get: { deletingCloud != nil },
+                set: { if !$0 { deletingCloud = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                guard let target = deletingCloud else { return }
+                deletingCloud = nil
+                Task {
+                    if let error = await wallet.deleteCloudAddress(id: target.id) {
+                        deleteError = error
+                    } else {
+                        if editingCloud?.id == target.id { editingCloud = nil }
+                        await store.loadAddresses()
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { deletingCloud = nil }
+        } message: {
+            Text("会从官方账号里真的删掉这个地址，删了恢复不了。")
+        }
+        .alert("删除失败", isPresented: Binding(
+            get: { deleteError != nil },
+            set: { if !$0 { deleteError = nil } }
+        )) {
+            Button("知道了", role: .cancel) { deleteError = nil }
+        } message: {
+            Text(deleteError ?? "")
+        }
+        .task {
+            await wallet.loadConfiguration()
+            if cloudMode { await wallet.loadCloudAddresses() }
+            await store.loadAddresses()
+            loading = false
+        }
+        .onChange(of: cloudAddressSwitch) { _, _ in
+            Task {
+                await wallet.loadConfiguration()
+                if cloudMode { await wallet.loadCloudAddresses() }
+                await store.loadAddresses()
+            }
+        }
     }
 }
