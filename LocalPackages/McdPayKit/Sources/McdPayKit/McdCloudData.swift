@@ -57,6 +57,11 @@ public struct McdCloudAddress: Sendable, Equatable, Codable, Identifiable {
     public let latitude: Double?
     public let longitude: Double?
     public let isDefault: Bool
+    // 修改地址（PUT）要原样带回的字段，GET 列表里就有
+    public let cityCode: String
+    public let streetAddress: String
+    public let gender: Int
+    public let tags: String
 }
 
 public struct McdCloudBadge: Sendable, Equatable, Codable, Identifiable {
@@ -147,6 +152,58 @@ extension McdNativePayClient {
             method: "GET", path: "/bff/member/addresses", business: ("1001", "103")
         )
         return try Self.parseCloudAddresses(value)
+    }
+
+    /// 真修改官方账号地址。抓包确认：PUT /bff/member/addresses/<id>，
+    /// biz (1004,103)，body 是 JSON 先 base64 编码再发送；
+    /// 未改手机号时 phone 传 null（手机号编码方式未知，不在这里改）。
+    /// 官方 App 没有设默认入口，body 里也没有 defaultAddress，不伪造。
+    public func updateCloudAddress(
+        original: McdCloudAddress,
+        fullName: String,
+        gender: Int,
+        detail: String,
+        tags: String
+    ) async throws {
+        let bodyObject: [String: Any] = [
+            "id": Int(original.id) ?? original.id,
+            "orderMode": "",
+            "detail": detail,
+            "phone": NSNull(),
+            "channel": "03",
+            "cityName": original.cityName,
+            "longitude": original.longitude ?? NSNull(),
+            "tags": tags,
+            "latitude": original.latitude ?? NSNull(),
+            "streetAddress": original.streetAddress,
+            "cityCode": original.cityCode,
+            "address": original.address,
+            "fullName": fullName,
+            "gender": gender,
+        ]
+        let json = try JSONSerialization.data(withJSONObject: bodyObject)
+        let body = Data(json.base64EncodedString().utf8)
+        _ = try await api(
+            method: "PUT",
+            path: "/bff/member/addresses/" + Self.pathComponent(original.id),
+            business: ("1004", "103"),
+            body: body
+        )
+    }
+
+    /// 真删除官方账号地址。抓包确认：DELETE 同路径，biz (1003,103)，无 body。
+    public func deleteCloudAddress(id: String) async throws {
+        _ = try await api(
+            method: "DELETE",
+            path: "/bff/member/addresses/" + Self.pathComponent(id),
+            business: ("1003", "103")
+        )
+    }
+
+    private static func pathComponent(_ raw: String) -> String {
+        raw.addingPercentEncoding(
+            withAllowedCharacters: CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        ) ?? raw
     }
 
     public func cloudBadges() async throws -> McdCloudBadgeSummary {
@@ -277,7 +334,11 @@ extension McdNativePayClient {
                 displayText: cloudText(item["displayFullText"]) ?? "",
                 latitude: cloudDouble(item["latitude"]),
                 longitude: cloudDouble(item["longitude"]),
-                isDefault: (cloudInt(item["defaultAddress"]) ?? 0) != 0
+                isDefault: (cloudInt(item["defaultAddress"]) ?? 0) != 0,
+                cityCode: cloudText(item["cityCode"]) ?? "",
+                streetAddress: cloudText(item["streetAddress"]) ?? "",
+                gender: cloudInt(item["gender"]) ?? 0,
+                tags: cloudTags(item["tags"])
             )
         }
     }
@@ -421,6 +482,14 @@ extension McdNativePayClient {
         }
         return categories
     }
+}
+
+private func cloudTags(_ value: Any?) -> String {
+    if let string = value as? String { return string }
+    if let list = value as? [Any] {
+        return list.compactMap { cloudText($0) }.joined(separator: ",")
+    }
+    return ""
 }
 
 private func cloudText(_ value: Any?) -> String? {
