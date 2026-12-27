@@ -528,6 +528,49 @@ final class McdNativeWalletBridge: ObservableObject {
         }
     }
 
+    /// 真修改云端地址。成功返回 nil 并强制刷新地址缓存；
+    /// 失败返回错误文案，不假装成功。日志只记成败，不记地址内容。
+    func updateCloudAddress(
+        original: McdCloudAddress,
+        fullName: String,
+        gender: Int,
+        detail: String,
+        tags: String
+    ) async -> String? {
+        guard configured else { return "官方账号未登录" }
+        cloudStatus = nil
+        let done = await cloudCall { client -> Bool in
+            try await client.updateCloudAddress(
+                original: original, fullName: fullName,
+                gender: gender, detail: detail, tags: tags)
+            return true
+        }
+        guard done == true else {
+            AppLog.log("cloud", "地址修改失败")
+            return cloudStatus ?? "修改地址失败，请稍后再试"
+        }
+        AppLog.log("cloud", "地址修改成功")
+        await loadCloudAddresses(force: true)
+        return nil
+    }
+
+    /// 真删除云端地址。成功返回 nil 并强制刷新地址缓存；失败返回错误文案。
+    func deleteCloudAddress(id: String) async -> String? {
+        guard configured else { return "官方账号未登录" }
+        cloudStatus = nil
+        let done = await cloudCall { client -> Bool in
+            try await client.deleteCloudAddress(id: id)
+            return true
+        }
+        guard done == true else {
+            AppLog.log("cloud", "地址删除失败")
+            return cloudStatus ?? "删除地址失败，请稍后再试"
+        }
+        AppLog.log("cloud", "地址删除成功")
+        await loadCloudAddresses(force: true)
+        return nil
+    }
+
     func loadCloudBadges(force: Bool = false) async {
         if !force, let cached = cloudCacheRead(
             McdCloudBadgeSummary.self, key: "badges", ttl: 24 * 3600, label: "徽章") {
